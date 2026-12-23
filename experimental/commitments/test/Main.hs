@@ -1,0 +1,96 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main where
+
+import Cardano.Ledger.Commitment
+import Control.Exception (ErrorCall, evaluate, try)
+import Control.Monad (forM_, unless)
+import Data.Bits (xor)
+import qualified Data.ByteString as B
+import Data.Either (isLeft)
+import qualified Data.Map.Strict as M
+import Numeric (showHex)
+
+check :: String -> Bool -> IO ()
+check label ok = unless ok (fail label)
+
+reject :: String -> Rows -> IO ()
+reject label r = do
+  result <- try (evaluate r) :: IO (Either ErrorCall Rows)
+  check label (isLeft result)
+
+mutations :: B.ByteString -> [B.ByteString]
+mutations b = B.empty : B.init b : (b <> "x") :
+  [B.take i b <> B.singleton (B.index b i `xor` 1) <> B.drop (i+1) b | i <- [0..B.length b - 1]]
+
+main :: IO ()
+main = do
+  let ids = [B.replicate 32 i | i <- [1..5]]
+      tx = transactions ids
+      key i = head ids <> B.pack [0,i]
+      k = B.replicate 34 255
+      entries = [(key 0, Just "a"), (key 1, Just "b"), (k, Just "c")]
+      first = M.fromList entries
+      pool i = B.replicate 28 i
+      poolRows = [(pool 1,20),(pool 2,30)]
+      stake = pools 50 poolRows
+      ctx = Context 764824073 206236815 675
+      verifyTx i = verifyRow (rowsRoot tx) 0 i (ids !! fromIntegral i)
+  forM_ [0..4] $ \i -> do
+    Just p <- pure (opening tx i)
+    check "valid tx" (verifyTx i p)
+    check "malformed tx" (all (not . verifyTx i) (mutations p))
+    check "wrong position" (not $ verifyTx ((i+1) `mod` 5) p)
+  check "empty" (opening (transactions []) 0 == Nothing && opening tx 5 == Nothing)
+  check "order" (rowsRoot tx /= rowsRoot (transactions (reverse ids)))
+  check "count" (rowsRoot tx /= rowsRoot (transactions (ids ++ [last ids])))
+  reject "bad tx" (transactions ["x"])
+  reject "bad total" (pools 51 poolRows)
+  reject "bad key" (pools 1 [("x",1)])
+  reject "unordered" (pools 50 (reverse poolRows))
+  reject "duplicate" (pools 40 (replicate 2 (head poolRows)))
+  Just s <- pure (opening stake 1)
+  let verifyStake n amount = verifyRow (rowsRoot stake) n 1 (pool 2 <> u64 amount)
+  check "valid stake" (verifyStake 50 30 s)
+  check "wrong total" (not $ verifyStake 51 30 s)
+  check "wrong weight" (not $ verifyStake 50 31 s)
+  check "bad stake path" (all (not . verifyStake 50 30) (mutations s))
+  tree <- either fail pure (apply empty first)
+  let ordered = [(ref,v) | (ref,Just v) <- entries]
+  check "snapshot order" (isLeft $ insertBatch empty (reverse ordered))
+  check "snapshot duplicate" (isLeft $ insertBatch empty (replicate 2 (head ordered)))
+  partial <- either fail pure (insertBatch empty (take 1 ordered))
+  completed <- either fail pure (insertBatch partial (drop 1 ordered))
+  check "bucket split across batches" (root completed == root tree)
+  let varied = M.fromList [(hashBytes (u64 i) <> B.pack [0,0],Just (u64 i)) | i <- [1..4096]]
+      (left,right) = M.partitionWithKey (\ref _ -> even (B.last (B.take 32 ref))) varied
+  allAtOnce <- either fail pure (apply empty varied)
+  inBatches <- either fail pure (apply empty left >>= flip apply right)
+  pruned <- either fail pure (apply inBatches (Nothing <$ varied))
+  check "batch order" (root allAtOnce == root inBatches && count inBatches == 4096)
+  check "prune to empty" (root pruned == root empty)
+  forM_ entries $ \(ref, value) -> do
+    Just p <- pure (bucketProof tree ref)
+    Just v <- pure value
+    check "valid output" (verifyOutput (root tree) ref v p)
+    check "wrong value" (not $ verifyOutput (root tree) ref (v <> "x") p)
+    check "bad bucket proof" (all (not . verifyOutput (root tree) ref v) (mutations p))
+  check "absent" (bucketProof tree (key 8) == Nothing)
+  check "short key" (isLeft $ apply tree $ M.singleton "x" Nothing)
+  check "duplicate insert" (isLeft $ apply tree first)
+  check "missing delete" (isLeft $ apply tree $ M.singleton (key 8) Nothing)
+  let delta = M.fromList [(key 0,Nothing), (key 2,Just "d")]
+  next <- either fail pure (apply tree delta)
+  check "spent" (count next == 3 && bucketProof next (key 0) == Nothing)
+  rebuilt <- either fail pure (apply empty $ M.insert (key 2) (Just "d") $ M.delete (key 0) first)
+  check "incremental" (root next == root rebuilt && root tree /= root next)
+  restored <- either fail pure (apply next $ M.fromList [(key 0,Just "a"),(key 2,Nothing)])
+  check "undo" (root restored == root tree)
+  check "rollback and replay" (fmap root (apply tree delta) == Right (root next))
+  let commitment c = combine c (rowsRoot tx) (root tree) (rowsRoot stake)
+      result = commitment ctx
+      hex b = concatMap (\w -> if w < 16 then '0' : showHex w "" else showHex w "") (B.unpack b)
+  forM_ [Context 1 206236815 675, Context 764824073 206236814 675, Context 764824073 206236815 674] $
+    \c -> check "context" (commitment c /= result)
+  check "independent Python vector" (hex result == "10ffd841d05fa5dd1a397d680fc88176a0b586e9ff8c8d95526b424fee26c67d")
+  putStrLn "Commitment tests passed"
