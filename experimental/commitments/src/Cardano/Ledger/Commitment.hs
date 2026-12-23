@@ -11,7 +11,7 @@ module Cardano.Ledger.Commitment
   ) where
 
 import Cardano.Crypto.Hash (Blake2b_256, hashToBytes, hashWith)
-import Control.Monad (foldM, guard)
+import Control.Monad (guard)
 import Data.Bits (shiftR, testBit)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
@@ -178,21 +178,36 @@ applySorted initial changes
       pure (node,rest)
     go _ hi (Bucket _ old) xs = do
       let (here,rest) = span ((< hi) . prefix . fst) xs
-      !node <- if S.null old
-        then bucket . B.concat <$> traverse fresh here
-        else do
-          let prior = M.fromDistinctAscList [(B.take 34 row,B.drop 34 row) | row <- records (S.fromShort old)]
-          new <- foldM update prior here
-          pure $! bucket $ B.concat [k <> h | (k,h) <- M.toAscList new]
+      updated <- patch (S.fromShort old) here
+      let !node = bucket updated
       pure (node,rest)
-    fresh (k,Just v) = Right $! k <> tag 7 [v]
-    fresh (_,Nothing) = Left "deleting unknown output"
-    update m (k,Nothing)
-      | M.member k m = Right $! M.delete k m
-      | otherwise = Left "deleting unknown output"
-    update m (k,Just v)
-      | M.member k m = Left "inserting existing output"
-      | otherwise = Right $! M.insert k (tag 7 [v]) m
+
+-- Keys have fixed width and both streams are strictly ascending. Find the
+-- next edit in the unconsumed suffix and copy each untouched span once.
+patch :: ByteString -> [(ByteString, Maybe ByteString)] -> Either String ByteString
+patch old edits = B.concat <$> go 0 edits
+  where
+    end = B.length old `div` recordSize
+    keyAt i = B.take 34 (B.drop (i * recordSize) old)
+    lowerBound k !lo !hi
+      | lo == hi = lo
+      | keyAt mid < k = lowerBound k (mid+1) hi
+      | otherwise = lowerBound k lo mid
+      where mid = lo + (hi-lo) `div` 2
+    go !pos [] = Right [B.drop (pos * recordSize) old]
+    go !pos ((k,v):rest) =
+      let i = lowerBound k pos end
+          found = i < end && keyAt i == k
+          prior = B.take ((i-pos) * recordSize) (B.drop (pos * recordSize) old)
+          copy xs = if i == pos then xs else prior : xs
+       in case v of
+            Nothing | found -> copy <$> go (i+1) rest
+                    | otherwise -> Left "deleting unknown output"
+            Just b | found -> Left "inserting existing output"
+                   | otherwise -> do
+                       let !h = tag 7 [b]
+                       more <- go i rest
+                       pure $ copy (k : h : more)
 
 -- | A bucket proof carries the other records in its bucket plus sibling
 -- hashes. Output values themselves remain in the ledger database.

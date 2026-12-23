@@ -87,6 +87,20 @@ main = do
   restored <- either fail pure (apply next $ M.fromList [(key 0,Just "a"),(key 2,Nothing)])
   check "undo" (root restored == root tree)
   check "rollback and replay" (fmap root (apply tree delta) == Right (root next))
+  let evens = [(key i, B.singleton i) | i <- [2,4..254]]
+      edits = M.fromList [(key i, if even i then Nothing else Just (B.singleton i))
+                         | i <- [1,2,3,63,64,65,66,67,128,129,131,252,254,255]]
+      expected = M.mapMaybe id (edits `M.union` M.fromList [(ref, Just v) | (ref,v) <- evens])
+  dense <- either fail pure (insertBatch empty evens)
+  patched <- either fail pure (apply dense edits)
+  fresh <- either fail pure (insertBatch empty (M.toAscList expected))
+  check "interleaved bucket edits" (root patched == root fresh && count patched == M.size expected)
+  forM_ (M.toList expected) $ \(ref,v) -> do
+    Just p <- pure (bucketProof patched ref)
+    check "proof after bucket edits" (verifyOutput (root fresh) ref v p)
+  check "missing after valid edits" (isLeft $ apply dense $ M.insert (key 253) Nothing edits)
+  check "existing after valid edits" (isLeft $ apply dense $ M.insert (key 250) (Just "x") edits)
+  check "no changes" (fmap root (apply dense M.empty) == Right (root dense))
   let commitment c = combine c (rowsRoot tx) (root tree) (rowsRoot stake)
       result = commitment ctx
       hex b = concatMap (\w -> if w < 16 then '0' : showHex w "" else showHex w "") (B.unpack b)
