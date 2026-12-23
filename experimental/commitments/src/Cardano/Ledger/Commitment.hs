@@ -8,18 +8,23 @@ module Cardano.Ledger.Commitment
   ( Digest, hashBytes, u64, Context (..), combine
   , Rows, transactions, pools, rowsRoot, opening, verifyRow
   , UTxO, empty, apply, insertBatch, count, root, bucketProof, verifyOutput, writeIndex
+  , FileIndex, emptyFile, fileRoot, fileCount, applyFile, insertFileBatch, fileProof, stageFile, flushFile
   ) where
 
-import Cardano.Crypto.Hash (Blake2b_256, hashToBytes, hashWith)
-import Control.Monad (guard)
+import Cardano.Crypto.Hash (Blake2b_256, hashToBytes, hashToBytesShort, hashWith)
+import Control.Applicative ((<|>))
+import Control.Monad (guard, unless)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT, except, runExceptT, throwE)
 import Data.Bits (shiftR, testBit)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Short as S
+import Data.Functor.Identity (Identity, runIdentity)
 import Data.List (foldl')
 import qualified Data.Map.Strict as M
 import Data.Word (Word64, Word8)
-import System.IO (Handle)
+import System.IO (Handle, SeekMode (AbsoluteSeek, SeekFromEnd), hFlush, hSeek, hTell)
 
 type Digest = ByteString
 
@@ -115,28 +120,106 @@ verifyRow expected total i value proof =
 
 -- Persistent tree with shared empty paths. A flat bucket of sorted fixed-width
 -- records costs less heap than keeping a Haskell object per live output.
-data UTxO = Node !S.ShortByteString !Int !UTxO !UTxO | Bucket !S.ShortByteString !S.ShortByteString
+data Tree a
+  = Node !S.ShortByteString !Int !(Tree a) !(Tree a)
+  | Bucket !S.ShortByteString !Int !a
+
+type UTxO = Tree S.ShortByteString
 
 depth, recordSize :: Int
 depth = 18
 recordSize = 34 + 32
 
-root :: UTxO -> Digest
+root :: Tree a -> Digest
 root (Node h _ _ _) = S.fromShort h
-root (Bucket h _) = S.fromShort h
+root (Bucket h _ _) = S.fromShort h
 
-count :: UTxO -> Int
+count :: Tree a -> Int
 count (Node _ n _ _) = n
-count (Bucket _ b) = S.length b `div` recordSize
+count (Bucket _ n _) = n
 
-branch :: UTxO -> UTxO -> UTxO
-branch l r = Node (S.toShort $ tag 9 [root l,root r]) (count l + count r) l r
+compactTag :: Word8 -> [ByteString] -> S.ShortByteString
+compactTag t xs = hashToBytesShort $ hashWith @Blake2b_256 id $ B.concat (B.singleton t : xs)
 
-bucket :: ByteString -> UTxO
-bucket b = Bucket (S.toShort $ tag 8 [b]) (S.toShort b)
+branch :: Tree a -> Tree a -> Tree a
+branch l r = Node (compactTag 9 [root l,root r]) (count l + count r) l r
+
+emptyTree :: a -> Tree a
+emptyTree payload = iterate (\x -> branch x x) leaf0 !! depth
+  where leaf0 = Bucket (compactTag 8 []) 0 payload
 
 empty :: UTxO
-empty = iterate (\x -> branch x x) (bucket B.empty) !! depth
+empty = emptyTree S.empty
+
+data Store m a = Store
+  { load :: Digest -> Int -> a -> m ByteString
+  , save :: ByteString -> m a
+  }
+
+memory :: Store Identity S.ShortByteString
+memory = Store (\_ _ -> pure . S.fromShort) (pure . S.toShort)
+
+-- | A single-writer scratch index. The caller keeps the binary read/write
+-- handle open for the lifetime of all versions. Offsets are process-local.
+data FileIndex = FileIndex !Handle !(Tree Location) !(Maybe (Tree Location))
+data Location = Offset !Integer | Pending !S.ShortByteString
+
+emptyFile :: Handle -> FileIndex
+emptyFile h = FileIndex h (emptyTree (Offset 0)) Nothing
+
+fileRoot :: FileIndex -> Digest
+fileRoot (FileIndex _ tree _) = root tree
+
+fileCount :: FileIndex -> Int
+fileCount (FileIndex _ tree _) = count tree
+
+-- Append complete buckets to preserve older roots across rollback. Never
+-- accept a short read or a modified bucket as input to a new commitment.
+onDisk :: Handle -> Store IO Location
+onDisk h = Store fetch append
+  where
+    fetch _ 0 _ = pure B.empty
+    fetch _ _ (Pending b) = pure $ S.fromShort b
+    fetch expected n (Offset offset) = do
+      hSeek h AbsoluteSeek offset
+      let len = n * recordSize
+      bytes <- B.hGet h len
+      unless (B.length bytes == len && tag 8 [bytes] == expected) $
+        fail "invalid UTxO bucket on disk"
+      pure bytes
+    append bytes = do
+      hSeek h SeekFromEnd 0
+      offset <- hTell h
+      B.hPut h bytes
+      pure (Offset offset)
+
+-- | Keep changed buckets in memory until the caller flushes. The root and
+-- proofs include each change immediately. The old tree shares unchanged paths.
+stageFile :: FileIndex -> M.Map ByteString (Maybe ByteString) -> IO (Either String FileIndex)
+stageFile (FileIndex h tree base) delta = runExceptT $ do
+  let buffer = (onDisk h) {save = pure . Pending . S.toShort}
+  next <- applySorted buffer tree (M.toAscList delta)
+  pure $ FileIndex h next (base <|> Just tree)
+
+-- | Compare with the last flushed root. A subtree changed and restored
+-- within a batch can reuse its original offsets without writing anything.
+flushFile :: FileIndex -> IO FileIndex
+flushFile file@(FileIndex _ _ Nothing) = pure file
+flushFile (FileIndex h tree (Just base)) = do
+  hSeek h SeekFromEnd 0
+  final <- go base tree
+  hFlush h
+  pure $! FileIndex h final Nothing
+  where
+    digest (Node x _ _ _) = x
+    digest (Bucket x _ _) = x
+    go old new | digest old == digest new = pure old
+    go (Node _ _ l r) (Node d n l' r') = Node d n <$> go l l' <*> go r r'
+    go _ (Bucket d n (Pending b)) = do
+      pos <- hTell h
+      B.hPut h (S.fromShort b)
+      pure $! Bucket d n (Offset pos)
+    go _ _ = fail "invalid buffered UTxO tree"
 
 right :: Int -> ByteString -> Bool
 right d k = testBit (B.index k (d `div` 8)) (7 - d `mod` 8)
@@ -148,38 +231,54 @@ records b | B.null b = []
 -- | Net block changes. A reference input must never appear as a deletion.
 -- Sorting by key makes each touched branch rebuild only once per batch.
 apply :: UTxO -> M.Map ByteString (Maybe ByteString) -> Either String UTxO
-apply initial = applySorted initial . M.toAscList
+apply initial = runIdentity . runExceptT . applySorted memory initial . M.toAscList
+
+applyFile :: FileIndex -> M.Map ByteString (Maybe ByteString) -> IO (Either String FileIndex)
+applyFile file delta = do
+  FileIndex h tree _ <- flushFile file
+  runExceptT $ FileIndex h <$> applySorted (onDisk h) tree (M.toAscList delta) <*> pure Nothing
 
 -- | The snapshot reader already yields ordered keys. Avoid constructing
 -- another map of the entire batch just to recover its ascending list.
 insertBatch :: UTxO -> [(ByteString, ByteString)] -> Either String UTxO
-insertBatch initial entries
-  | and (zipWith (<) keys (drop 1 keys)) = applySorted initial [(k,Just v) | (k,v) <- entries]
-  | otherwise = Left "unsorted or repeated output"
+insertBatch initial = runIdentity . runExceptT . insertWith memory initial
+
+insertFileBatch :: FileIndex -> [(ByteString, ByteString)] -> IO (Either String FileIndex)
+insertFileBatch file entries = do
+  FileIndex h tree _ <- flushFile file
+  runExceptT $ FileIndex h <$> insertWith (onDisk h) tree entries <*> pure Nothing
+
+insertWith :: Monad m => Store m a -> Tree a -> [(ByteString, ByteString)] -> ExceptT String m (Tree a)
+insertWith store initial entries
+  | and (zipWith (<) keys (drop 1 keys)) = applySorted store initial [(k,Just v) | (k,v) <- entries]
+  | otherwise = throwE "unsorted or repeated output"
   where keys = map fst entries
 
 -- Return the unconsumed suffix instead of copying a list at every level.
 -- The prefix interval for a node ends just before its upper bound.
-applySorted :: UTxO -> [(ByteString, Maybe ByteString)] -> Either String UTxO
-applySorted initial changes
-  | any ((/= 34) . B.length . fst) changes = Left "expected a 34-byte TxIn"
+{-# INLINE applySorted #-}
+applySorted :: Monad m => Store m a -> Tree a -> [(ByteString, Maybe ByteString)] -> ExceptT String m (Tree a)
+applySorted store initial changes
+  | any ((/= 34) . B.length . fst) changes = throwE "expected a 34-byte TxIn"
   | otherwise = fst <$> go (2 ^ depth) (2 ^ depth) initial changes
   where
     prefix :: ByteString -> Int
     prefix k = (fromIntegral (B.index k 0) * 65536 + fromIntegral (B.index k 1) * 256
               + fromIntegral (B.index k 2)) `shiftR` (24 - depth)
-    go _ _ node [] = Right (node,[])
-    go _ hi node xs@((k,_):_) | prefix k >= hi = Right (node,xs)
+    go _ _ node [] = pure (node,[])
+    go _ hi node xs@((k,_):_) | prefix k >= hi = pure (node,xs)
     go width hi (Node _ _ l r) xs = do
       let half = width `div` 2
       (!l',rs) <- go half (hi-half) l xs
       (!r',rest) <- go half hi r rs
       let !node = branch l' r'
       pure (node,rest)
-    go _ hi (Bucket _ old) xs = do
+    go _ hi leafNode@(Bucket _ n old) xs = do
       let (here,rest) = span ((< hi) . prefix . fst) xs
-      updated <- patch (S.fromShort old) here
-      let !node = bucket updated
+      raw <- lift $ load store (root leafNode) n old
+      updated <- except $ patch raw here
+      payload <- lift $ save store updated
+      let !node = Bucket (compactTag 8 [updated]) (B.length updated `div` recordSize) payload
       pure (node,rest)
 
 -- Keys have fixed width and both streams are strictly ascending. Find the
@@ -212,15 +311,24 @@ patch old edits = B.concat <$> go 0 edits
 -- | A bucket proof carries the other records in its bucket plus sibling
 -- hashes. Output values themselves remain in the ledger database.
 bucketProof :: UTxO -> ByteString -> Maybe ByteString
-bucketProof tree k = guard (B.length k == 34) >> go 0 tree []
+bucketProof tree = runIdentity . proofWith memory tree
+
+fileProof :: FileIndex -> ByteString -> IO (Maybe ByteString)
+fileProof (FileIndex h tree _) = proofWith (onDisk h) tree
+
+proofWith :: Monad m => Store m a -> Tree a -> ByteString -> m (Maybe ByteString)
+proofWith store tree k
+  | B.length k /= 34 = pure Nothing
+  | otherwise = go 0 tree []
   where
     go d (Node _ _ l r) hs
       | right d k = go (d+1) r (root l : hs)
       | otherwise = go (d+1) l (root r : hs)
-    go _ (Bucket _ b) hs = do
-      let raw = S.fromShort b
-      guard (any ((== k) . B.take 34) (records raw))
-      pure (B.concat (hs ++ [raw]))
+    go _ leafNode@(Bucket _ n b) hs = do
+      raw <- load store (root leafNode) n b
+      pure $ do
+        guard (any ((== k) . B.take 34) (records raw))
+        pure (B.concat (hs ++ [raw]))
 
 verifyOutput :: Digest -> ByteString -> ByteString -> ByteString -> Bool
 verifyOutput expected k v p =
@@ -237,4 +345,4 @@ verifyOutput expected k v p =
 -- The ledger keeps the original outputs. A reader can recreate all branches.
 writeIndex :: Handle -> UTxO -> IO ()
 writeIndex h (Node _ _ l r) = writeIndex h l >> writeIndex h r
-writeIndex h (Bucket _ b) = B.hPut h (S.fromShort b)
+writeIndex h (Bucket _ _ b) = B.hPut h (S.fromShort b)

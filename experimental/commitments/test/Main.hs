@@ -3,13 +3,15 @@
 module Main where
 
 import Cardano.Ledger.Commitment
-import Control.Exception (ErrorCall, evaluate, try)
+import Control.Exception (ErrorCall, IOException, bracket, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.Bits (xor)
 import qualified Data.ByteString as B
 import Data.Either (isLeft)
 import qualified Data.Map.Strict as M
 import Numeric (showHex)
+import System.Directory (getTemporaryDirectory, removeFile)
+import System.IO (hClose, hFileSize, hSetFileSize, openBinaryTempFile)
 
 check :: String -> Bool -> IO ()
 check label ok = unless ok (fail label)
@@ -101,6 +103,54 @@ main = do
   check "missing after valid edits" (isLeft $ apply dense $ M.insert (key 253) Nothing edits)
   check "existing after valid edits" (isLeft $ apply dense $ M.insert (key 250) (Just "x") edits)
   check "no changes" (fmap root (apply dense M.empty) == Right (root dense))
+  tmp <- getTemporaryDirectory
+  bracket (openBinaryTempFile tmp "commitment-test")
+      (\(file,h) -> hClose h >> removeFile file) $ \(_,h) -> do
+    let disk0 = emptyFile h
+        insert t xs = insertFileBatch t xs >>= either fail pure
+        edit t d = applyFile t d >>= either fail pure
+    disk1 <- insert disk0 (take 40 evens) >>= flip insert (drop 40 evens)
+    let stage t d = stageFile t d >>= either fail pure
+    initialSize <- hFileSize h
+    pending <- stage disk1 edits
+    pendingProof <- fileProof pending (key 129)
+    check "pending proof" (pendingProof == bucketProof fresh (key 129))
+    let undo = M.mapWithKey (\ref _ -> M.lookup ref (M.fromList evens)) edits
+    cancelled <- stage pending undo >>= flushFile
+    size <- hFileSize h
+    check "cancelled writes" (size == initialSize && fileRoot cancelled == root dense)
+    staged <- stage pending (M.singleton k (Just "third"))
+    flushed <- flushFile staged
+    expectedBoth <- either fail pure (apply fresh (M.singleton k (Just "third")))
+    check "flush preserves root" (fileRoot staged == root expectedBoth &&
+      fileRoot flushed == root expectedBoth)
+    forM_ [k, key 129, key 2] $ \ref -> do
+      p <- fileProof flushed ref
+      check "proof after flush" (p == bucketProof expectedBoth ref)
+    written <- hFileSize h
+    _ <- flushFile flushed
+    finalSize <- hFileSize h
+    check "flush once" (written == finalSize && written > initialSize)
+    disk2 <- edit disk1 edits
+    check "file roots" (fileRoot disk0 == root empty && fileRoot disk1 == root dense &&
+      fileRoot disk2 == root fresh && fileCount disk2 == count fresh)
+    forM_ [1,2,64,66,67,128,250,255] $ \i -> do
+      p <- fileProof disk2 (key i)
+      prev <- fileProof disk1 (key i)
+      check "file proof" (p == bucketProof fresh (key i))
+      check "file rollback" (prev == bucketProof dense (key i))
+    bad <- applyFile disk1 $ M.insert k Nothing edits
+    check "late failure" (isLeft bad)
+    again <- edit disk1 edits
+    check "file replay after failure" (fileRoot again == fileRoot disk2)
+    disk3 <- edit disk2 (Nothing <$ expected)
+    check "file prune" (fileRoot disk3 == root empty)
+    hSetFileSize h 0
+    broken <- try (edit disk1 edits) :: IO (Either IOException FileIndex)
+    check "short read" (isLeft broken)
+    B.hPut h (B.replicate 20000 0)
+    corrupt <- try (fileProof disk1 (key 2)) :: IO (Either IOException (Maybe B.ByteString))
+    check "corrupt bucket" (isLeft corrupt)
   let commitment c = combine c (rowsRoot tx) (root tree) (rowsRoot stake)
       result = commitment ctx
       hex b = concatMap (\w -> if w < 16 then '0' : showHex w "" else showHex w "") (B.unpack b)
