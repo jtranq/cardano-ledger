@@ -9,6 +9,8 @@ module Cardano.Ledger.Commitment
   , Rows, transactions, pools, rowsRoot, opening, verifyRow
   , UTxO, empty, apply, insertBatch, count, root, bucketProof, verifyOutput, writeIndex
   , FileIndex, emptyFile, fileRoot, fileCount, applyFile, insertFileBatch, fileProof, stageFile, flushFile
+  , stageMeasured, fileOffsets, restoreFile, compactFile
+  , Copy, startCopy, copyStep, copyReady, finishCopy
   ) where
 
 import Cardano.Crypto.Hash (Blake2b_256, hashToBytes, hashToBytesShort, hashWith)
@@ -19,8 +21,11 @@ import Control.Monad.Trans.Except (ExceptT, except, runExceptT, throwE)
 import Data.Bits (shiftR, testBit)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
+import qualified Data.ByteString.Builder as Build
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Short as S
 import Data.Functor.Identity (Identity, runIdentity)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (foldl')
 import qualified Data.Map.Strict as M
 import Data.Word (Word64, Word8)
@@ -196,8 +201,23 @@ onDisk h = Store fetch append
 -- | Keep changed buckets in memory until the caller flushes. The root and
 -- proofs include each change immediately. The old tree shares unchanged paths.
 stageFile :: FileIndex -> M.Map ByteString (Maybe ByteString) -> IO (Either String FileIndex)
-stageFile (FileIndex h tree base) delta = runExceptT $ do
-  let buffer = (onDisk h) {save = pure . Pending . S.toShort}
+stageFile = stageWith (pure . Pending . S.toShort)
+
+-- | Total bytes staged by one block. Counting repeated edits again gives
+-- a conservative flush threshold without retaining another map of keys.
+stageMeasured :: FileIndex -> M.Map ByteString (Maybe ByteString) -> IO (Either String FileIndex, Int)
+stageMeasured file delta = do
+  bytes <- newIORef 0
+  let keep b = do
+        modifyIORef' bytes (+ B.length b)
+        pure $! Pending (S.toShort b)
+  result <- stageWith keep file delta
+  n <- readIORef bytes
+  pure (result,n)
+
+stageWith :: (ByteString -> IO Location) -> FileIndex -> M.Map ByteString (Maybe ByteString) -> IO (Either String FileIndex)
+stageWith keep (FileIndex h tree base) delta = runExceptT $ do
+  let buffer = (onDisk h) {save = keep}
   next <- applySorted buffer tree (M.toAscList delta)
   pure $ FileIndex h next (base <|> Just tree)
 
@@ -346,3 +366,109 @@ verifyOutput expected k v p =
 writeIndex :: Handle -> UTxO -> IO ()
 writeIndex h (Node _ _ l r) = writeIndex h l >> writeIndex h r
 writeIndex h (Bucket _ _ b) = B.hPut h (S.fromShort b)
+
+-- | One offset (8 bytes) and record count (4 bytes) per prefix. Rebuild
+-- the Merkle hashes from the data itself when opening a checkpoint.
+fileOffsets :: FileIndex -> IO ByteString
+fileOffsets (FileIndex _ _ (Just _)) = fail "checkpoint requires a flushed index"
+fileOffsets (FileIndex _ tree Nothing) = pure $! BL.toStrict $ Build.toLazyByteString $ go tree
+  where
+    go (Node _ _ l r) = go l <> go r
+    go (Bucket _ n (Offset pos)) =
+      Build.word64BE (fromIntegral pos) <> Build.word32BE (fromIntegral n)
+    go _ = error "unflushed UTxO bucket"
+
+-- | Rehash all live records and compare to a caller-supplied root. Never
+-- allocate a bucket based solely on a length from an unchecked manifest.
+restoreFile :: Handle -> Integer -> ByteString -> Digest -> IO FileIndex
+restoreFile h size offsets expected = do
+  unless (B.length offsets == 12 * 2 ^ depth) $ fail "bad offset table length"
+  tree <- go depth 0
+  unless (root tree == expected) $ fail "UTxO root mismatch on recovery"
+  pure $! FileIndex h tree Nothing
+  where
+    go :: Int -> Int -> IO (Tree Location)
+    go 0 i = do
+      let entry = B.drop (12*i) offsets
+          pos = toInteger (read64 (B.take 8 entry))
+          n = fromIntegral (read64 (B.take 4 (B.drop 8 entry))) :: Int
+          len = n * recordSize
+      unless (pos + toInteger len <= size) $ fail "bucket beyond checkpoint"
+      bytes <- if n == 0 then pure B.empty else hSeek h AbsoluteSeek pos >> B.hGet h len
+      unless (B.length bytes == len) $ fail "truncated UTxO bucket"
+      pure $! Bucket (compactTag 8 [bytes]) n (Offset pos)
+    go d i = do
+      !l <- go (d-1) (2*i)
+      !r <- go (d-1) (2*i+1)
+      pure $! branch l r
+
+-- | Copy only reachable buckets to a fresh file. Old versions continue
+-- to refer to their original handle until the caller retires them.
+compactFile :: Handle -> FileIndex -> IO FileIndex
+compactFile dest (FileIndex src tree _) = do
+  hSeek dest AbsoluteSeek 0
+  rebuilt <- copyTree src dest tree
+  hFlush dest
+  pure $! FileIndex dest rebuilt Nothing
+
+copyTree :: Handle -> Handle -> Tree Location -> IO (Tree Location)
+copyTree src dest = go
+  where
+    go (Node d n l r) = do
+      !l' <- go l
+      !r' <- go r
+      pure $! Node d n l' r'
+    go leafNode@(Bucket d n loc) = do
+      bytes <- load (onDisk src) (root leafNode) n loc
+      pos <- hTell dest
+      B.hPut dest bytes
+      pure $! Bucket d n (Offset pos)
+
+-- | The copy owns no live offsets until publication. Each step copies
+-- one subtree from a frozen source, independent of subsequent edits.
+data Copy = Copy !FileIndex !Int ![Tree Location]
+
+startCopy :: FileIndex -> Copy
+startCopy source = Copy source 0 []
+
+copyReady :: Copy -> Bool
+copyReady (Copy _ n _) = n == 512
+
+copyStep :: Handle -> Copy -> IO Copy
+copyStep _ c | copyReady c = pure c
+copyStep dest (Copy source@(FileIndex src t _) n done) = do
+  -- The top nine bits select one of 512 equally wide prefix ranges.
+  let select (-1) node = node
+      select bit (Node _ _ l r) = select (bit-1) (if testBit n bit then r else l)
+      select _ _ = error "UTxO tree shorter than prefix"
+  !sub <- copyTree src dest (select 8 t)
+  pure $! Copy source (n+1) (sub:done)
+
+-- | Reconcile changes since the copy started. A checkpoint published in
+-- the meantime may have moved pending edits into the old file.
+finishCopy :: Handle -> Copy -> FileIndex -> IO FileIndex
+finishCopy dest copy@(Copy base _ done) (FileIndex src latest _) = do
+  unless (copyReady copy) $ fail "incomplete UTxO copy"
+  copied <- join (reverse done)
+  unless (root copied == fileRoot base) $ fail "UTxO copy root mismatch"
+  !result <- reconcile copied latest
+  hFlush dest
+  pure $! FileIndex dest result Nothing
+  where
+    join [t] = pure t
+    join ts = pair ts >>= join
+    pair [] = pure []
+    pair (l:r:rest) = do
+      let !parent = branch l r
+      (parent:) <$> pair rest
+    pair _ = fail "unbalanced UTxO copy"
+    reconcile old@(Node d _ l r) (Node d' n l' r')
+      | d == d' = pure old
+      | otherwise = do
+          !a <- reconcile l l'
+          !b <- reconcile r r'
+          pure $! Node d' n a b
+    reconcile old@(Bucket d _ _) new@(Bucket d' _ _)
+      | d == d' = pure old
+      | otherwise = copyTree src dest new
+    reconcile _ _ = fail "UTxO copy shape mismatch"

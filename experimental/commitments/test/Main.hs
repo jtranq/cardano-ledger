@@ -3,6 +3,7 @@
 module Main where
 
 import Cardano.Ledger.Commitment
+import qualified Cardano.Ledger.Commitment.Storage as Disk
 import Control.Exception (ErrorCall, IOException, bracket, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.Bits (xor)
@@ -10,7 +11,9 @@ import qualified Data.ByteString as B
 import Data.Either (isLeft)
 import qualified Data.Map.Strict as M
 import Numeric (showHex)
-import System.Directory (getTemporaryDirectory, removeFile)
+import System.Directory (getFileSize, getTemporaryDirectory, removeFile, removePathForcibly)
+import System.Exit (ExitCode (ExitFailure))
+import System.Posix.Process (ProcessStatus (Exited), exitImmediately, forkProcess, getProcessStatus)
 import System.IO (hClose, hFileSize, hSetFileSize, openBinaryTempFile)
 
 check :: String -> Bool -> IO ()
@@ -151,6 +154,101 @@ main = do
     B.hPut h (B.replicate 20000 0)
     corrupt <- try (fileProof disk1 (key 2)) :: IO (Either IOException (Maybe B.ByteString))
     check "corrupt bucket" (isLeft corrupt)
+  let point slotNo h = Disk.Point 1 slotNo (B.replicate 32 h)
+      pointA = point 1 1
+      pointB = point 2 2
+      pointC = point 3 3
+      pointD = point 4 4
+      expectFailure label action = do
+        result <- try action :: IO (Either IOException ())
+        check label (isLeft result)
+      scratch = do
+        (dir,h) <- openBinaryTempFile tmp "reopen"
+        hClose h
+        removeFile dir
+        pure dir
+  bracket scratch removePathForcibly $ \dir -> do
+    let recovered pt r = Disk.withRecovered dir pt r
+        opens pt r = recovered pt r $ \store -> do
+          actual <- Disk.currentRoot store
+          check "reopened digest" (actual == r)
+        child name = dir ++ "/" ++ name
+        add store changes = Disk.stage store (M.fromList changes)
+    Disk.withNew dir $ \store -> do
+      Disk.seed store ordered
+      _ <- Disk.checkpoint store pointA 4096
+      expectFailure "two writers" (opens pointA (root tree))
+      Disk.stage store delta
+      pending <- Disk.pendingBytes store
+      check "pending bytes" (pending > 0)
+      stats <- Disk.checkpoint store pointB 0
+      check "compact" (Disk.compacted stats && Disk.activeBytes stats == 198)
+      pending' <- Disk.pendingBytes store
+      check "pending reset" (pending' == 0)
+      add store [(key 12,Just "uncommitted")]
+    expectFailure "wrong network" $ opens (Disk.Point 2 2 (B.replicate 32 2)) (root next)
+    expectFailure "wrong fork" $ opens (point 2 3) (root next)
+    expectFailure "wrong slot" $ opens (point 3 2) (root next)
+    expectFailure "wrong root" $ opens pointB (root tree)
+    -- Leave a real appended bucket behind without closing the writer or
+    -- publishing its offsets. A new process must see the last committed tree.
+    pid <- forkProcess $ recovered pointB (root next) $ \store -> do
+      Disk.seed store [(key 11,"orphan"),(B.replicate 34 128,"another")]
+      exitImmediately (ExitFailure 23)
+    status <- getProcessStatus True False pid
+    check "abrupt child exit" (status == Just (Exited (ExitFailure 23)))
+    orphanSize <- getFileSize (child "buckets1")
+    check "uncommitted tail persisted" (orphanSize > 198)
+    opens pointB (root next)
+    B.appendFile (child "buckets1") "partial bucket"
+    B.writeFile (child "next") "incomplete manifest"
+    opens pointA (root tree)
+    recovered pointB (root next) $ \store -> do
+      Just p <- Disk.proof store (key 2)
+      check "proof after recovery" (verifyOutput (root next) (key 2) "d" p)
+      add store [(key 0,Just "a"), (key 2,Nothing)]
+      stats <- Disk.checkpoint store pointC 0
+      check "reclaim tail" (Disk.compacted stats && Disk.activeBytes stats == 198)
+    expectFailure "expired checkpoint" $ opens pointA (root tree)
+    opens pointC (root tree)
+    -- Fork from the older bank and publish into the other slot.
+    recovered pointB (root next) $ \store -> do
+      _ <- Disk.checkpoint store pointD 4096
+      pure ()
+    opens pointD (root next)
+    expectFailure "superseded fork" $ opens pointC (root tree)
+    B.writeFile (child "state0") "torn manifest"
+    expectFailure "torn manifest" $ opens pointD (root next)
+    opens pointB (root next)
+    B.writeFile (child "buckets1") (B.replicate 198 0)
+    expectFailure "modified live data" $ opens pointB (root next)
+    B.writeFile (child "buckets1") "short"
+    expectFailure "missing live data" $ opens pointB (root next)
+  bracket scratch removePathForcibly $ \dir -> do
+    Disk.withNew dir $ \store -> do
+      Disk.seed store ordered
+      _ <- Disk.incrementalCheckpoint store pointA 4096
+      Disk.stage store delta
+      initialSweep <- Disk.incrementalCheckpoint store pointB 0
+      check "copy scheduled" (not $ Disk.compacted initialSweep)
+      -- The first and last prefixes are copied on different blocks.
+      -- Publish an intervening checkpoint while the copy is in progress.
+      Disk.stage store (M.singleton (key 4) (Just "late edit"))
+      middle <- Disk.incrementalCheckpoint store pointC 0
+      check "no early switch" (not $ Disk.compacted middle)
+      forM_ [2..511 :: Int] $ \_ -> Disk.stage store M.empty
+      Disk.stage store (M.singleton k Nothing)
+      stats <- Disk.incrementalCheckpoint store pointD 4096
+      check "copy published" (Disk.compacted stats)
+    mid <- either fail pure (apply next (M.singleton (key 4) (Just "late edit")))
+    latest <- either fail pure (apply mid (M.singleton k Nothing))
+    Disk.withRecovered dir pointC (root mid) $ \store -> do
+      p <- Disk.proof store k
+      check "previous bank available" (p == bucketProof mid k)
+    Disk.withRecovered dir pointD (root latest) $ \store -> do
+      p <- Disk.proof store (key 4)
+      missing <- Disk.proof store k
+      check "edits across copy" (p == bucketProof latest (key 4) && missing == Nothing)
   let commitment c = combine c (rowsRoot tx) (root tree) (rowsRoot stake)
       result = commitment ctx
       hex b = concatMap (\w -> if w < 16 then '0' : showHex w "" else showHex w "") (B.unpack b)
