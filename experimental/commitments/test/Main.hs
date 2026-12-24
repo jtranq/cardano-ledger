@@ -55,6 +55,26 @@ main = do
   reject "bad key" (pools 1 [("x",1)])
   reject "unordered" (pools 50 (reverse poolRows))
   reject "duplicate" (pools 40 (replicate 2 (head poolRows)))
+  forM_ ([1..65] ++ [127,128,129,255,256,257,2875,4097]) $ \n -> do
+    let ws = [(B.replicate 20 0 <> u64 i, i `mod` 7) | i <- [1..n]]
+        total = sum (map snd ws)
+        (prefix,suffix) = splitAt (fromIntegral (n `div` 3)) ws
+        partialStake = foldl addPool startPools prefix
+        resumed = foldl addPool partialStake suffix
+        expected = rowsRoot (pools total ws)
+    check "rolling root" (poolCount resumed == n && finishPools total resumed == Just expected)
+    check "root only" (poolRoot total ws == expected)
+  let parent = addPool startPools (pool 1,20)
+      extend i = finishPools 50 (addPool parent (pool i,30))
+  check "fork-local prefix" (extend 2 == Just (rowsRoot stake) && extend 3 /= extend 2)
+  check "no speculative digest for an empty mark" (finishPools 1 startPools == Nothing)
+  check "no partial digest for wrong total" (finishPools 50 parent == Nothing)
+  reject "empty active stake" (poolRoot 0 [])
+  reject "wrong total" (poolRoot 49 poolRows)
+  reject "unsorted root" (poolRoot 50 (reverse poolRows))
+  reject "repeated root" (poolRoot 40 (replicate 2 (head poolRows)))
+  reject "short key" (poolRoot 1 [("x",1)])
+  reject "overflow" (poolRoot 1 [(pool 1,maxBound),(pool 2,2)])
   Just s <- pure (opening stake 1)
   let verifyStake n amount = verifyRow (rowsRoot stake) n 1 (pool 2 <> u64 amount)
   check "valid stake" (verifyStake 50 30 s)

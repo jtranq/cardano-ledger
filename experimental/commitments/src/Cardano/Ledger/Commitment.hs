@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 
@@ -6,6 +7,7 @@
 -- depends on this module. The caller supplies the network and the active epoch.
 module Cardano.Ledger.Commitment
   ( Digest, hashBytes, u64, Context (..), combine
+  , PoolAccumulator, startPools, poolCount, addPool, finishPools, poolRoot
   , Rows, transactions, pools, rowsRoot, opening, verifyRow, deriveRow
   , UTxO, empty, apply, insertBatch, count, root, bucketProof, verifyOutput, writeIndex
   , FileIndex, emptyFile, fileRoot, fileCount, applyFile, insertFileBatch, fileProof, stageFile, flushFile
@@ -29,6 +31,8 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (foldl')
 import qualified Data.Map.Strict as M
 import Data.Word (Word64, Word8)
+import GHC.Generics (Generic)
+import NoThunks.Class (NoThunks)
 import System.IO (Handle, SeekMode (AbsoluteSeek, SeekFromEnd), hFlush, hSeek, hTell)
 
 type Digest = ByteString
@@ -70,6 +74,53 @@ pools total entries
   | not (and $ zipWith (<) ids (drop 1 ids)) = error "unordered or repeated pool"
   | otherwise = rows 4 total [k <> u64 v | (k,v) <- entries]
   where ids = map fst entries
+
+-- | Strict prefix of one ordered pool distribution. There is one digest per
+-- set bit of the count, smallest subtree first. No earlier pool map or path
+-- is reachable from the accumulator.
+data PoolAccumulator = PoolAccumulator !Word64 !Word64 !ByteString !Peaks
+  deriving (Show, Generic)
+data Peaks = End | Peak !Digest !Peaks deriving (Show, Generic)
+
+instance NoThunks PoolAccumulator
+instance NoThunks Peaks
+
+startPools :: PoolAccumulator
+startPools = PoolAccumulator 0 0 B.empty End
+
+poolCount :: PoolAccumulator -> Word64
+poolCount (PoolAccumulator n _ _ _) = n
+
+addPool :: PoolAccumulator -> (ByteString, Word64) -> PoolAccumulator
+addPool (PoolAccumulator n subtotal previous peaks) (key, weight)
+  | B.length key /= 28 = error "invalid pool key width"
+  | key <= previous = error "unordered or repeated pool"
+  | maxBound - subtotal < weight = error "active stake overflow"
+  | n == maxBound = error "pool count overflow"
+  | otherwise = PoolAccumulator (n + 1) (subtotal + weight) key (carry n digest peaks)
+  where
+    digest = tag 4 [u64 n, key, u64 weight]
+    carry !i !rhs stack
+      | even i = Peak rhs stack
+      | Peak left rest <- stack = carry (i `div` 2) (tag 5 [left, rhs]) rest
+      | otherwise = error "missing pool subtree"
+
+-- | Odd subtrees advance without a hash until they have a left sibling.
+finishPools :: Word64 -> PoolAccumulator -> Maybe Digest
+finishPools total (PoolAccumulator n subtotal _ peaks)
+  | total == 0 || subtotal /= total = Nothing
+  | Peak rhs rest <- peaks = Just $! tag 6 [u64 n, u64 total, join rhs rest]
+  | otherwise = Nothing
+  where
+    join !rhs End = rhs
+    join !rhs (Peak left rest) = join (tag 5 [left, rhs]) rest
+
+-- | Same digest as rowsRoot . pools total, without building a proof tree.
+poolRoot :: Word64 -> [(ByteString, Word64)] -> Digest
+poolRoot total entries =
+  case finishPools total (foldl' addPool startPools entries) of
+    Nothing -> error "inconsistent active stake"
+    Just digest -> digest
 
 rows :: Word8 -> Word64 -> [ByteString] -> Rows
 rows t total xs = Rows t n total levels r

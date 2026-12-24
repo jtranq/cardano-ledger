@@ -19,6 +19,7 @@ import Data.List (maximumBy)
 import qualified Data.Map.Strict as M
 import Data.Ord (comparing)
 import Data.Word (Word64)
+import GHC.Conc (getAllocationCounter)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Stats (allocated_bytes, gc, gcdetails_live_bytes, getRTSStats, getRTSStatsEnabled)
 import System.Environment (getArgs)
@@ -185,6 +186,28 @@ live epochs blocks = do
   metric "with_two_epochs" two
   metric "with_largest_trie" peak
 
+-- Measure one cold construction per epoch per process. Force the digest
+-- before sampling the end clock and keep the decoded inputs out of the loop.
+{-# NOINLINE coldStake #-}
+coldStake :: Bool -> Weights -> C.Digest
+coldStake streaming (total,pools)
+  | streaming = C.poolRoot total pools
+  | otherwise = C.rowsRoot (C.pools total pools)
+
+poolCosts :: Bool -> Epochs -> IO ()
+poolCosts streaming epochs = do
+  putStrLn "epoch,ns,allocatedBytes,root"
+  performGC
+  forM_ (M.toAscList epochs) $ \(epoch,weights) -> do
+    a0 <- getAllocationCounter
+    t0 <- getMonotonicTimeNSec
+    !digest <- evaluate (coldStake streaming weights)
+    t1 <- getMonotonicTimeNSec
+    a1 <- getAllocationCounter
+    Builder.hPutBuilder stdout $
+      Builder.word64Dec epoch <> "," <> Builder.word64Dec (t1-t0)
+        <> "," <> Builder.int64Dec (a0-a1) <> "," <> Builder.byteStringHex digest <> "\n"
+
 main :: IO ()
 main = do
   [path,mode] <- getArgs
@@ -194,6 +217,8 @@ main = do
   (magic,epochs,blocks) <- evaluate (force (runGet parse bytes))
   when (null blocks) (fail "empty trace")
   case mode of
+    "PoolTree" -> poolCosts False epochs
+    "PoolRoot" -> poolCosts True epochs
     "Live" -> live epochs blocks
     "Proofs" -> proofs magic epochs blocks
     "Rollback" -> rollback magic epochs blocks
