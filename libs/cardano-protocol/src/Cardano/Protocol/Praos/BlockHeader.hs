@@ -29,6 +29,7 @@
 module Cardano.Protocol.Praos.BlockHeader (
   Header (HeaderConstr, Header, headerBody, headerSig),
   HeaderBody (..),
+  CommitmentRoot,
   headerHash,
   headerSize,
 ) where
@@ -44,7 +45,9 @@ import Cardano.Ledger.Binary (
   Annotator (..),
   DecCBOR (decCBOR),
   EncCBOR (..),
+  decodeBreakOr,
   decodeFixedSized,
+  decodeListLenOrIndef,
   encodeFixedSized,
   encodeListLen,
   ifDecoderVersionAtLeast,
@@ -85,6 +88,10 @@ import GHC.Generics (Generic)
 import Lens.Micro (Lens', lens, to)
 import NoThunks.Class (NoThunks (..))
 
+-- | The private network commits to ordered transaction IDs and active stake.
+-- Keep the digest distinct from the hash of the complete block body.
+data CommitmentRoot
+
 -- | The body of the header is the part which gets hashed to form the hash
 -- chain.
 data HeaderBody crypto = HeaderBody
@@ -108,6 +115,8 @@ data HeaderBody crypto = HeaderBody
   -- ^ operational certificate
   , hbProtVer :: !ProtVer
   -- ^ protocol version
+  , hbCommitment :: !(Maybe (Hash.Hash HASH CommitmentRoot))
+  -- ^ Presence is enforced by the private network's block validation rule.
   }
   deriving (Generic)
 
@@ -191,8 +200,9 @@ instance Crypto crypto => EncCBOR (HeaderBody crypto) where
       , hbBodyHash
       , hbOCert
       , hbProtVer
+      , hbCommitment
       } =
-      encodeListLen 10
+      encodeListLen (maybe 10 (const 11) hbCommitment)
         <> encCBOR hbBlockNo
         <> encCBOR hbSlotNo
         <> encCBOR hbPrev
@@ -203,36 +213,32 @@ instance Crypto crypto => EncCBOR (HeaderBody crypto) where
         <> encCBOR hbBodyHash
         <> encCBOR hbOCert
         <> encCBOR hbProtVer
+        <> foldMap encCBOR hbCommitment
 
 instance Crypto crypto => DecCBOR (HeaderBody crypto) where
-  decCBOR =
-    ifDecoderVersionAtLeast (natVersion @12) decoder $ do
-      decode $
-        RecD HeaderBody
-          <! From
-          <! From
-          <! From
-          <! From
-          <! D decodeFixedSized
-          <! From
-          <! From
-          <! From
-          <! mapCoder unCBORGroup From
-          <! From
-    where
-      decoder =
-        decodeRecordNamed "HeaderBody" (const 10) $
-          HeaderBody
-            <$> decCBOR
-            <*> decCBOR
-            <*> decCBOR
-            <*> decCBOR
-            <*> decodeFixedSized
-            <*> decCBOR
-            <*> decCBOR
-            <*> decCBOR
-            <*> (unCBORGroup <$> decCBOR)
-            <*> decCBOR
+  decCBOR = do
+    size <- decodeListLenOrIndef
+    -- An extension is only encoded in a definite eleven-element record.
+    -- Keep support for the legacy indefinite encoding of ten fields.
+    commitment <- case size of
+      Just 10 -> pure (pure Nothing)
+      Just 11 -> pure (Just <$> decCBOR)
+      Nothing -> pure $ do
+        end <- decodeBreakOr
+        if end then pure Nothing else fail "unexpected field in indefinite HeaderBody"
+      _ -> fail "invalid HeaderBody length"
+    HeaderBody
+      <$> decCBOR
+      <*> decCBOR
+      <*> decCBOR
+      <*> decCBOR
+      <*> decodeFixedSized
+      <*> decCBOR
+      <*> decCBOR
+      <*> decCBOR
+      <*> (unCBORGroup <$> decCBOR)
+      <*> decCBOR
+      <*> commitment
 
 instance Crypto crypto => EncCBOR (HeaderRaw crypto) where
   encCBOR (HeaderRaw body sig) =

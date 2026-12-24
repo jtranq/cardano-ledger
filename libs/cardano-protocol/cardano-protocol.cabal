@@ -103,6 +103,8 @@ test-suite tests
 
   build-depends:
     base,
-    cardano-ledger-binary:testlib,
+    bytestring,
+    cardano-crypto-class,
+    cardano-ledger-binary:{cardano-ledger-binary, testlib},
     cardano-ledger-core:{cardano-ledger-core, testlib},
     cardano-protocol:{cardano-protocol, testlib},
