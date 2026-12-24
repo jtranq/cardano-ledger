@@ -4,7 +4,7 @@
 -- | Two-subtree research format. The transaction trie follows CIP-0178's
 -- index and value rules. Its node encodings are local experiment choices.
 module Cardano.Ledger.Commitment.Pair
-  ( Trie, transactions, txRoot, proveTx, verifyTx, indexKey
+  ( Trie, transactions, txRoot, transactionRoot, proveTx, verifyTx, indexKey
   , Stake, stake, advance, stakeRoot, provePool
   , combine, verifyTxAt, verifyPoolAt
   ) where
@@ -73,6 +73,49 @@ transactions = build . zipWith (\i tx -> (key i,tx)) [0..]
           | i < min (B.length first) (B.length final), B.index first i == B.index final i = prefix (i+1)
           | otherwise = i
     strip n = map (\(p,v) -> (B.drop n p,v))
+
+-- | Validate a root without retaining paths or child maps for proof serving.
+-- Indices are dense and assigned by position. Share only a bounded prefix of
+-- their encodings across blocks. Larger indices follow the same wire rules.
+transactionRoot :: [ByteString] -> Digest
+transactionRoot ids = build 0 (assign smallKeys ids)
+  where
+    assign _ [] = []
+    assign (k:ks) (tx:rest) = (k,tx) : assign ks rest
+    assign [] rest = zipWith (\i tx -> (key i,tx)) [smallCount..] rest
+
+    build _ [] = txRoot Empty
+    build depth [(k,tx)]
+      | B.length tx /= 32 = error "expected 32-byte transaction ID"
+      | depth == B.length k = hashBytes ("\x83\x02\x40\x58\x20" <> tx)
+      | otherwise = hashBytes (leaf (B.drop depth k) tx)
+    build depth entries@((first,_):_)
+      | next > depth =
+          let path = B.take (next - depth) (B.drop depth first)
+           in hashBytes (B.concat ["\x83\x01",pathField path,hashField (build next entries)])
+      | otherwise = hashBytes (B.concat ("\x82\x00\x90" : fields 0 entries))
+      where
+        -- Sorted prefix-free keys let the two endpoints determine the
+        -- common prefix. Within a branch each digit occurs in just one run.
+        final = fst (last entries)
+        next = shared depth
+        shared i
+          | B.index first i == B.index final i = shared (i+1)
+          | otherwise = i
+        digit (k,_) = fromIntegral (B.index k depth) :: Int
+        fields i [] = [B.replicate (16-i) 246 | i < 16]
+        fields i (x:rest) =
+          let d = digit x
+              (same,more) = span ((== d) . digit) rest
+              child = hashField (build (depth+1) (x:same))
+              suffix = child : fields (d+1) more
+           in if d == i then suffix else B.replicate (d-i) 246 : suffix
+
+smallCount :: Word64
+smallCount = 512
+
+smallKeys :: [ByteString]
+smallKeys = map key [0..smallCount-1]
 
 -- | Root-to-leaf CBOR nodes. The proof includes the leaf transaction ID.
 proveTx :: Trie -> Word64 -> Maybe [ByteString]

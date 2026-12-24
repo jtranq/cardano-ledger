@@ -28,7 +28,7 @@ import System.Mem (performGC)
 type Weights = (Word64, [(B.ByteString,Word64)])
 type Epochs = M.Map Word64 Weights
 type Block = (Word64,Word64,[B.ByteString])
-data Mode = Off | Tx | Stake | Both deriving (Eq, Read)
+data Mode = Off | Tx | Stake | Both | RootOnly deriving (Eq, Read)
 data Sample = Sample !Word64 !Word64 !B.ByteString
 
 parse :: Get (Word64,Epochs,[Block])
@@ -67,7 +67,8 @@ compute mode magic epochs cache (slot,e,ids) =
         Off -> B.empty
         Tx -> tx
         Stake -> stake
-        Both -> P.combine (C.Context magic slot e) tx stake)
+        Both -> P.combine (C.Context magic slot e) tx stake
+        RootOnly -> P.combine (C.Context magic slot e) (P.transactionRoot ids) stake)
 
 run :: Mode -> Word64 -> Epochs -> [Block] -> IO ()
 run mode magic epochs blocks = do
@@ -81,7 +82,7 @@ run mode magic epochs blocks = do
   performGC
   before <- getRTSStats
   t0 <- getMonotonicTimeNSec
-  initial <- if mode == Stake || mode == Both
+  initial <- if mode == Stake || mode == Both || mode == RootOnly
              then Just <$> evaluate (P.stake e0 (epochs M.! e0))
              else pure Nothing
   t1 <- getMonotonicTimeNSec

@@ -20,9 +20,9 @@ import System.IO (hClose, hFileSize, hSetFileSize, openBinaryTempFile)
 check :: String -> Bool -> IO ()
 check label ok = unless ok (fail label)
 
-reject :: String -> Rows -> IO ()
+reject :: String -> a -> IO ()
 reject label r = do
-  result <- try (evaluate r) :: IO (Either ErrorCall Rows)
+  result <- try (evaluate r >> pure ()) :: IO (Either ErrorCall ())
   check label (isLeft result)
 
 mutations :: B.ByteString -> [B.ByteString]
@@ -270,6 +270,10 @@ main = do
         ,(257,"e99d7b22e1666c1e6f399821bdfca701df43a649492eee68ae1178f684319412")]
   forM_ vectors $ \(n,h) -> check "independent MPT vector"
     (hex (Pair.txRoot (Pair.transactions (take n orderedIds))) == h)
+  forM_ ([0..257] ++ [271,272,273,440,511,512,513,4096,65537]) $ \n -> do
+    let batch = take n (cycle orderedIds)
+    check "root without proof nodes" (Pair.transactionRoot batch == Pair.txRoot (Pair.transactions batch))
+  reject "invalid transaction ID in root" (Pair.transactionRoot [head orderedIds,"bad"])
   check "canonical index keys" (map Pair.indexKey [23,24,255,256,65535,65536,4294967296] ==
     map B.pack [[23],[24,24],[24,255],[25,1,0],[25,255,255],[26,0,1,0,0],[27,0,0,0,1,0,0,0,0]])
   check "empty trie" (Pair.proveTx (Pair.transactions []) 0 == Nothing)
