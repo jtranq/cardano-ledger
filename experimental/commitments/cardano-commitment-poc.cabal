@@ -6,11 +6,11 @@ build-type: Simple
 synopsis: Experimental block commitments for offline replay
 
 library
-  exposed-modules: Cardano.Ledger.Commitment, Cardano.Ledger.Commitment.Storage
+  exposed-modules: Cardano.Ledger.Commitment, Cardano.Ledger.Commitment.Pair, Cardano.Ledger.Commitment.Storage
   hs-source-dirs: src
   default-language: Haskell2010
   ghc-options: -Wall -O2
-  build-depends: base >= 4.16 && < 5, bytestring, containers, directory, filepath, transformers, unix >= 2.8, cardano-crypto-class >= 2.6 && < 2.8
+  build-depends: base >= 4.16 && < 5, bytestring, containers, directory, filepath, transformers, unix >= 2.8, cardano-crypto-class >= 2.5 && < 2.8
 
 test-suite commitment-tests
   type: exitcode-stdio-1.0
@@ -26,3 +26,10 @@ executable commitment-index
   default-language: Haskell2010
   ghc-options: -Wall -O2 -rtsopts
   build-depends: base, binary, bytestring, containers, deepseq, directory, cardano-commitment-poc
+
+executable commitment-pair
+  main-is: Pair.hs
+  hs-source-dirs: bench
+  default-language: Haskell2010
+  ghc-options: -Wall -O2 -rtsopts
+  build-depends: base, binary, bytestring, containers, deepseq, cardano-commitment-poc

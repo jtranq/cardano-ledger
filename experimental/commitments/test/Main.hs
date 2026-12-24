@@ -3,6 +3,7 @@
 module Main where
 
 import Cardano.Ledger.Commitment
+import qualified Cardano.Ledger.Commitment.Pair as Pair
 import qualified Cardano.Ledger.Commitment.Storage as Disk
 import Control.Exception (ErrorCall, IOException, bracket, evaluate, try)
 import Control.Monad (forM_, unless)
@@ -255,4 +256,46 @@ main = do
   forM_ [Context 1 206236815 675, Context 764824073 206236814 675, Context 764824073 206236815 674] $
     \c -> check "context" (commitment c /= result)
   check "independent Python vector" (hex result == "10ffd841d05fa5dd1a397d680fc88176a0b586e9ff8c8d95526b424fee26c67d")
+  let orderedIds = [hashBytes (u64 i) | i <- [0..256]]
+      txTrie = Pair.transactions orderedIds
+      txHash = Pair.txRoot txTrie
+      cached = Pair.stake 675 (50,poolRows)
+      pairRoot = Pair.combine ctx txHash (Pair.stakeRoot cached)
+      vectors =
+        [(0, "45b0cfc220ceec5b7c1c62c4d4193d38e4eba48e8815729ce75f9c0ab0e4c1c0")
+        ,(1, "49d752d26f3598aad03cc384fe36f4a5c9114976b862f9a735858362c5e104aa")
+        ,(24,"e73a8a8914c968811c77f667c75a6dfc8206b57896407151b334eb24133eb058")
+        ,(25,"43c174949a2c26ebd912b9e3c3ee743a57d15eb0ce172de59b8bfe9716edef50")
+        ,(256,"0b20ea663a79208e5acc1a0aa2952e11287c0c7316aba4871c9891cd72a3ac8d")
+        ,(257,"e99d7b22e1666c1e6f399821bdfca701df43a649492eee68ae1178f684319412")]
+  forM_ vectors $ \(n,h) -> check "independent MPT vector"
+    (hex (Pair.txRoot (Pair.transactions (take n orderedIds))) == h)
+  check "canonical index keys" (map Pair.indexKey [23,24,255,256,65535,65536,4294967296] ==
+    map B.pack [[23],[24,24],[24,255],[25,1,0],[25,255,255],[26,0,1,0,0],[27,0,0,0,1,0,0,0,0]])
+  check "empty trie" (Pair.proveTx (Pair.transactions []) 0 == Nothing)
+  check "absent key" (Pair.proveTx txTrie 257 == Nothing)
+  check "transaction order" (Pair.txRoot (Pair.transactions (reverse orderedIds)) /= txHash)
+  forM_ (zip [0..] orderedIds) $ \(i,txid) -> do
+    Just path <- pure (Pair.proveTx txTrie i)
+    let valid = Pair.verifyTxAt pairRoot ctx (Pair.stakeRoot cached)
+    check "MPT opening" (valid i txid path)
+    check "wrong index" (not $ valid (i+1) txid path)
+    check "wrong transaction" (not $ valid i (hashBytes txid) path)
+    check "truncated" (not $ valid i txid (init path))
+    check "trailing node" (not $ valid i txid (path ++ [B.empty]))
+    check "wrong slot" (not $ Pair.verifyTxAt pairRoot (Context 764824073 1 675)
+      (Pair.stakeRoot cached) i txid path)
+    forM_ [0..length path-1] $ \j -> do
+      let bad = take j path ++ [B.snoc (path !! j) 0] ++ drop (j+1) path
+      check "mutated node" (not $ valid i txid bad)
+  Just poolPath <- pure (Pair.provePool cached 1)
+  let good context amount = Pair.verifyPoolAt pairRoot context txHash 50 1 (pool 2 <> u64 amount) poolPath
+  check "paired pool" (good ctx 30 && not (good ctx 31))
+  check "wrong epoch" (not $ good (Context 764824073 206236815 676) 30)
+  check "wrong network" (not $ good (Context 2 206236815 675) 30)
+  check "cache hit" (Pair.stakeRoot (Pair.advance cached 675 (error "unneeded")) == Pair.stakeRoot cached)
+  let leftFork = Pair.advance cached 676 (50,[(pool 1,50)])
+      rightFork = Pair.advance cached 676 (50,[(pool 2,50)])
+  check "restore parent on fork" (Pair.stakeRoot leftFork /= Pair.stakeRoot rightFork &&
+    Pair.stakeRoot rightFork == rowsRoot (pools 50 [(pool 2,50)]))
   putStrLn "Commitment tests passed"

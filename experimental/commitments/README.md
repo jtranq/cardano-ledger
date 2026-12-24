@@ -21,3 +21,11 @@ A single writer appends changed buckets. It syncs the data and temporary manifes
 `checkpoint` copies the entire live set once stale bytes exceed the supplied threshold. `incrementalCheckpoint` instead starts copying a frozen version. Each subsequent call to `stage` copies one of 512 prefix ranges. At the next checkpoint after the copy completes the writer reconciles changed subtrees and publishes the new offsets. A crash can discard a partially copied file. Up to three data files may coexist during a switch. An older file is removed only when neither published checkpoint needs it.
 
 These are replay experiments. Call operations sequentially and use a local filesystem. The stale threshold triggers work and can be exceeded while a copy is running. It is not a hard disk limit. Tests include an abrupt child-process exit, corrupt data, rollback across compaction and edits during a copy. They do not exercise power loss or a failing filesystem.
+
+## Transactions and active stake
+
+`Cardano.Ledger.Commitment.Pair` implements the [two-subtree research format](https://github.com/jtranq/cardano-consensus-commitments/blob/main/PAIR.md). A transaction proof carries the trie nodes along the index path and the pool root. A pool proof carries a path through the active distribution and the transaction root. Both verifiers require an independently authenticated parent and context. The trie uses experimental CBOR node encodings.
+
+Retain the immutable stake tree for a ledger version. Restore the ancestor's tree before replaying a competing branch. The epoch number alone cannot identify the distribution across forks. Each binary Merkle level is one packed byte string so a proof reads at most one sibling per level.
+
+Run `commitment-pair events.bin MODE +RTS -T -A16m` on the checked trace from the research repository. Use `Off`, `Tx`, `Stake` or `Both` for a timed pass over decoded inputs. Use `Live` for retained heap, `Rollback` to reapply epoch crossings from saved parents and `Proofs` to open and check every transaction and each epoch's pool rows. These modes measure the commitment in isolation. Use the corresponding `db-analyser` branch for full validation.

@@ -6,7 +6,7 @@
 -- depends on this module. The caller supplies the network and the active epoch.
 module Cardano.Ledger.Commitment
   ( Digest, hashBytes, u64, Context (..), combine
-  , Rows, transactions, pools, rowsRoot, opening, verifyRow
+  , Rows, transactions, pools, rowsRoot, opening, verifyRow, deriveRow
   , UTxO, empty, apply, insertBatch, count, root, bucketProof, verifyOutput, writeIndex
   , FileIndex, emptyFile, fileRoot, fileCount, applyFile, insertFileBatch, fileProof, stageFile, flushFile
   , stageMeasured, fileOffsets, restoreFile, compactFile
@@ -53,7 +53,7 @@ combine (Context network slot epoch) tx ledger stake
 
 -- An odd node advances unchanged. The count, ordinal and tree type are bound
 -- independently so that no proof can be transplanted into another position.
-data Rows = Rows !Word8 !Word64 !Word64 ![[Digest]] !Digest
+data Rows = Rows !Word8 !Word64 !Word64 ![ByteString] !Digest
 
 rowsRoot :: Rows -> Digest
 rowsRoot (Rows _ _ _ _ r) = r
@@ -75,13 +75,16 @@ rows :: Word8 -> Word64 -> [ByteString] -> Rows
 rows t total xs = Rows t n total levels r
   where
     n = fromIntegral (length xs)
-    levels = grow (zipWith (leaf t) [0..] xs)
-    grow [] = []
-    grow [x] = [[x]]
-    grow ys = ys : grow (pair ys)
-    pair (a:b:rest) = tag (t+1) [a,b] : pair rest
-    pair rest = rest
-    top = if null xs then B.empty else head (last levels)
+    -- Each level is a packed sequence of digests. A proof can read one
+    -- sibling per level without walking or retaining a list of leaf objects.
+    levels = grow (B.concat (zipWith (leaf t) [0..] xs))
+    grow level
+      | B.length level <= 32 = [level]
+      | otherwise = level : grow (B.concat $ pair level)
+    pair level
+      | B.length level <= 32 = [level]
+      | otherwise = tag (t+1) [B.take 64 level] : pair (B.drop 64 level)
+    top = last levels
     r = tag (t+2) [u64 n,u64 total,top]
 
 leaf :: Word8 -> Word64 -> ByteString -> Digest
@@ -99,25 +102,32 @@ opening (Rows t n total levels _) i = do
   pure $ B.concat (B.singleton t : u64 n : u64 total : u64 i : go i levels)
   where
     go _ [] = []
-    go j (ys:yss) = take 1 (drop (fromIntegral (if even j then j+1 else j-1)) ys)
-                       ++ go (j `div` 2) yss
+    go j (level:rest) =
+      let sibling = if even j then j+1 else j-1
+          offset = fromIntegral sibling * 32
+       in B.take 32 (B.drop offset level) : go (j `div` 2) rest
 
 read64 :: ByteString -> Word64
 read64 = B.foldl' (\a b -> a * 256 + fromIntegral b) 0
 
 verifyRow :: Digest -> Word64 -> Word64 -> ByteString -> ByteString -> Bool
-verifyRow expected total i value proof =
-  B.length proof >= 25 && validRow t value && (t /= 1 || total == 0)
-  && field 9 == total && field 17 == i && i < n
-  && check n i (leaf t i value) (B.drop 25 proof)
+verifyRow expected total i value proof = deriveRow total i value proof == Just expected
+
+-- | Compute the authenticated child candidate for a proof ending at a
+-- larger commitment. The caller must still check that commitment.
+deriveRow :: Word64 -> Word64 -> ByteString -> ByteString -> Maybe Digest
+deriveRow total i value proof = do
+  guard (B.length proof >= 25 && validRow t value && (t /= 1 || total == 0))
+  guard (field 9 == total && field 17 == i && i < n)
+  check n i (leaf t i value) (B.drop 25 proof)
   where
     t = B.head proof
     field j = read64 (B.take 8 (B.drop j proof))
     n = field 1
-    check 1 _ h rest = B.null rest && tag (t+2) [u64 n,u64 total,h] == expected
+    check 1 _ h rest = guard (B.null rest) >> pure (tag (t+2) [u64 n,u64 total,h])
     check width j h rest
       | even j && j == width - 1 = next h rest
-      | B.length rest < 32 = False
+      | B.length rest < 32 = Nothing
       | otherwise = next (tag (t+1) (if even j then [h,s] else [s,h])) more
       where
         (s,more) = B.splitAt 32 rest
