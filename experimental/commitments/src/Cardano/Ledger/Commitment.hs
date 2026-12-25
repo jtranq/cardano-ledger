@@ -132,12 +132,12 @@ poolDigest = hashToBytesShort . hashWith @Blake2b_256 id
 -- Both children are already compact. Read them in place instead of
 -- expanding two short byte strings and then concatenating a third.
 mergePools :: S.ShortByteString -> S.ShortByteString -> S.ShortByteString
-mergePools left right = poolDigest (fixedBytes 65 byte)
+mergePools left rhs = poolDigest (fixedBytes 65 byte)
   where
     byte 0 = 5
     byte i
       | i <= 32 = S.index left (i - 1)
-      | otherwise = S.index right (i - 33)
+      | otherwise = S.index rhs (i - 33)
 
 -- | Odd subtrees advance without a hash until they have a left sibling.
 finishPools :: Word64 -> PoolAccumulator -> Maybe Digest
