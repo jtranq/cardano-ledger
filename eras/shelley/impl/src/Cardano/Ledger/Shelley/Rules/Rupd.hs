@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE EmptyDataDeriving #-}
@@ -39,7 +40,9 @@ import Cardano.Ledger.Shelley.LedgerState (
 import Cardano.Ledger.Slot (
   Duration (..),
   EpochNo (..),
+#ifndef REWARD_TRACE
   SlotNo,
+#endif
   epochInfoEpoch,
   epochInfoFirst,
   epochInfoSize,
@@ -60,6 +63,12 @@ import Control.State.Transition (
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import Data.Void (Void)
+#ifdef REWARD_TRACE
+import Cardano.Ledger.Slot (SlotNo (..))
+import Control.Monad.Trans.Reader (reader, runReader)
+import Debug.Trace (traceEvent)
+import GHC.Exts (lazy)
+#endif
 import GHC.Generics (Generic)
 
 data RupdEnv era
@@ -118,6 +127,18 @@ rupdTransition = do
     k <- asks securityParameter -- Maximum number of blocks we are allowed to roll back
     return (slotsPerEpoch, slot, slot +* Duration sr, maxLL, asc, k, e)
   let maxsupply = Coin (fromIntegral maxLL)
+#ifdef REWARD_TRACE
+  -- Measure the forced update, including demand for its strict fields.
+  -- A completed pulser bypasses this path even after the deadline.
+  let finish p = reader $ \globals ->
+        let SlotNo n = s
+            tag = " reward.force " ++ show n
+            result@(reward, event) = lazy (runReader (completeStep p) globals)
+         in traceEvent ("cc begin" ++ tag) $
+              reward `seq` event `seq` traceEvent ("cc end" ++ tag) result
+#else
+  let finish = completeStep
+#endif
   case determineRewardTiming s slot slotForce of
     -- Waiting for the stability point, do nothing, keep waiting
     RewardsTooEarly -> pure SNothing
@@ -141,12 +162,12 @@ rupdTransition = do
         SNothing -> do
           -- Nothing has been done, so start, and then complete the pulser. We hope this is very rare.
           let pulser = startStep slotsPerEpoch b es maxsupply asc k
-          (reward, event) <- liftSTS $ completeStep pulser
+          (reward, event) <- liftSTS $ finish pulser
           tellRupd "Starting too late" (RupdEvent (succ e) event)
           pure (SJust reward)
         SJust p@(Pulsing _ _) -> do
           -- We have been pulsing, but we ran out of time, so complete the pulser.
-          (reward, event) <- liftSTS $ completeStep p
+          (reward, event) <- liftSTS $ finish p
           tellRupd "Completing too late" (RupdEvent (succ e) event)
           pure (SJust reward)
         complete@(SJust (Complete _)) -> pure complete
