@@ -78,15 +78,17 @@ pools total entries
 -- | Strict prefix of one ordered pool distribution. There is one digest per
 -- set bit of the count, smallest subtree first. No earlier pool map or path
 -- is reachable from the accumulator.
-data PoolAccumulator = PoolAccumulator !Word64 !Word64 !ByteString !Peaks
+-- Rollback history retains one prefix per block. A small pinned key or
+-- digest can keep an entire allocation block live after the batch ends.
+data PoolAccumulator = PoolAccumulator !Word64 !Word64 !S.ShortByteString !Peaks
   deriving (Show, Generic)
-data Peaks = End | Peak !Digest !Peaks deriving (Show, Generic)
+data Peaks = End | Peak !S.ShortByteString !Peaks deriving (Show, Generic)
 
 instance NoThunks PoolAccumulator
 instance NoThunks Peaks
 
 startPools :: PoolAccumulator
-startPools = PoolAccumulator 0 0 B.empty End
+startPools = PoolAccumulator 0 0 S.empty End
 
 poolCount :: PoolAccumulator -> Word64
 poolCount (PoolAccumulator n _ _ _) = n
@@ -94,26 +96,27 @@ poolCount (PoolAccumulator n _ _ _) = n
 addPool :: PoolAccumulator -> (ByteString, Word64) -> PoolAccumulator
 addPool (PoolAccumulator n subtotal previous peaks) (key, weight)
   | B.length key /= 28 = error "invalid pool key width"
-  | key <= previous = error "unordered or repeated pool"
+  | compactKey <= previous = error "unordered or repeated pool"
   | maxBound - subtotal < weight = error "active stake overflow"
   | n == maxBound = error "pool count overflow"
-  | otherwise = PoolAccumulator (n + 1) (subtotal + weight) key (carry n digest peaks)
+  | otherwise = PoolAccumulator (n + 1) (subtotal + weight) compactKey (carry n digest peaks)
   where
-    digest = tag 4 [u64 n, key, u64 weight]
+    compactKey = S.toShort key
+    digest = compactTag 4 [u64 n, key, u64 weight]
     carry !i !rhs stack
       | even i = Peak rhs stack
-      | Peak left rest <- stack = carry (i `div` 2) (tag 5 [left, rhs]) rest
+      | Peak left rest <- stack = carry (i `div` 2) (compactTag 5 [S.fromShort left, S.fromShort rhs]) rest
       | otherwise = error "missing pool subtree"
 
 -- | Odd subtrees advance without a hash until they have a left sibling.
 finishPools :: Word64 -> PoolAccumulator -> Maybe Digest
 finishPools total (PoolAccumulator n subtotal _ peaks)
   | total == 0 || subtotal /= total = Nothing
-  | Peak rhs rest <- peaks = Just $! tag 6 [u64 n, u64 total, join rhs rest]
+  | Peak rhs rest <- peaks = Just $! tag 6 [u64 n, u64 total, join (S.fromShort rhs) rest]
   | otherwise = Nothing
   where
     join !rhs End = rhs
-    join !rhs (Peak left rest) = join (tag 5 [left, rhs]) rest
+    join !rhs (Peak left rest) = join (tag 5 [S.fromShort left, rhs]) rest
 
 -- | Same digest as rowsRoot . pools total, without building a proof tree.
 poolRoot :: Word64 -> [(ByteString, Word64)] -> Digest

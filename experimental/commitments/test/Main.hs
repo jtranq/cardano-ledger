@@ -64,6 +64,14 @@ main = do
         expected = rowsRoot (pools total ws)
     check "rolling root" (poolCount resumed == n && finishPools total resumed == Just expected)
     check "root only" (poolRoot total ws == expected)
+  -- Compare keys as unsigned bytes even across the high bit. The retained
+  -- prefix must also work with a key sliced from a larger input buffer.
+  let slice w = B.take 28 (B.drop 13 (B.replicate 4096 w))
+      high = [(slice 0x7f,1), (slice 0x80,2), (slice 0xff,3)]
+      prefixHigh = addPool startPools (head high)
+  check "compact key order" (finishPools 6 (foldl addPool prefixHigh (tail high)) == Just (rowsRoot (pools 6 high)))
+  reject "duplicate across batches" (addPool prefixHigh (pool 0x7f,1))
+  reject "descending across batches" (addPool prefixHigh (pool 0x7e,1))
   let parent = addPool startPools (pool 1,20)
       extend i = finishPools 50 (addPool parent (pool i,30))
   check "fork-local prefix" (extend 2 == Just (rowsRoot stake) && extend 3 /= extend 2)
