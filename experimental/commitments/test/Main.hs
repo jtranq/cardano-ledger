@@ -9,6 +9,8 @@ import Control.Exception (ErrorCall, IOException, bracket, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.Bits (xor)
 import qualified Data.ByteString as B
+import qualified Data.ByteString.Builder as Builder
+import qualified Data.ByteString.Lazy as BL
 import Data.Either (isLeft)
 import qualified Data.Map.Strict as M
 import Numeric (showHex)
@@ -31,6 +33,11 @@ mutations b = B.empty : B.init b : (b <> "x") :
 
 main :: IO ()
 main = do
+  -- The same encoder is used on both sides of the proof tests.
+  let words64 = [0, 1, 255, 256, maxBound, 0x0102030405060708]
+              ++ [w | k <- [1..63 :: Int], let x = 2 ^ k, w <- [x-1,x,x+1]]
+  forM_ words64 $ \w ->
+    check "64-bit big-endian fields" (u64 w == BL.toStrict (Builder.toLazyByteString (Builder.word64BE w)))
   let ids = [B.replicate 32 i | i <- [1..5]]
       tx = transactions ids
       key i = head ids <> B.pack [0,i]

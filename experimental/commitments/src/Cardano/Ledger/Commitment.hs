@@ -40,8 +40,20 @@ type Digest = ByteString
 hashBytes :: ByteString -> Digest
 hashBytes = hashToBytes . hashWith @Blake2b_256 id
 
+-- Fill one buffer directly. Packing lists of octets dominates allocation
+-- when the ledger streams thousands of pool weights through the same code.
+fixedBytes :: Int -> (Int -> Word8) -> ByteString
+fixedBytes size at = fst (B.unfoldrN size step 0)
+  where
+    step i = Just (at i, i + 1)
+{-# INLINE fixedBytes #-}
+
+wordByte :: Word64 -> Int -> Word8
+wordByte w i = fromIntegral (w `shiftR` (8 * (7 - i)))
+{-# INLINE wordByte #-}
+
 u64 :: Word64 -> ByteString
-u64 w = B.pack [fromIntegral (w `shiftR` i) | i <- [56,48..0]]
+u64 w = fixedBytes 8 (wordByte w)
 
 tag :: Word8 -> [ByteString] -> Digest
 tag t xs = hashBytes $ B.concat (B.singleton t : xs)
@@ -102,21 +114,40 @@ addPool (PoolAccumulator n subtotal previous peaks) (key, weight)
   | otherwise = PoolAccumulator (n + 1) (subtotal + weight) compactKey (carry n digest peaks)
   where
     compactKey = S.toShort key
-    digest = compactTag 4 [u64 n, key, u64 weight]
+    -- tag (1), ordinal (8), pool ID (28), lovelace (8)
+    digest = poolDigest (fixedBytes 45 byte)
+    byte 0 = 4
+    byte i
+      | i < 9 = wordByte n (i - 1)
+      | i < 37 = B.index key (i - 9)
+      | otherwise = wordByte weight (i - 37)
     carry !i !rhs stack
       | even i = Peak rhs stack
-      | Peak left rest <- stack = carry (i `div` 2) (compactTag 5 [S.fromShort left, S.fromShort rhs]) rest
+      | Peak left rest <- stack = carry (i `div` 2) (mergePools left rhs) rest
       | otherwise = error "missing pool subtree"
+
+poolDigest :: ByteString -> S.ShortByteString
+poolDigest = hashToBytesShort . hashWith @Blake2b_256 id
+
+-- Both children are already compact. Read them in place instead of
+-- expanding two short byte strings and then concatenating a third.
+mergePools :: S.ShortByteString -> S.ShortByteString -> S.ShortByteString
+mergePools left right = poolDigest (fixedBytes 65 byte)
+  where
+    byte 0 = 5
+    byte i
+      | i <= 32 = S.index left (i - 1)
+      | otherwise = S.index right (i - 33)
 
 -- | Odd subtrees advance without a hash until they have a left sibling.
 finishPools :: Word64 -> PoolAccumulator -> Maybe Digest
 finishPools total (PoolAccumulator n subtotal _ peaks)
   | total == 0 || subtotal /= total = Nothing
-  | Peak rhs rest <- peaks = Just $! tag 6 [u64 n, u64 total, join (S.fromShort rhs) rest]
+  | Peak rhs rest <- peaks = Just $! tag 6 [u64 n, u64 total, S.fromShort (join rhs rest)]
   | otherwise = Nothing
   where
     join !rhs End = rhs
-    join !rhs (Peak left rest) = join (tag 5 [S.fromShort left, rhs]) rest
+    join !rhs (Peak left rest) = join (mergePools left rhs) rest
 
 -- | Same digest as rowsRoot . pools total, without building a proof tree.
 poolRoot :: Word64 -> [(ByteString, Word64)] -> Digest
