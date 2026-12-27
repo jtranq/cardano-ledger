@@ -104,6 +104,8 @@ main = do
     reject "invalid ID inside a branch" (Pair.transactionRoot (xs ++ ["bad"] ++ ys))
     let altered = xs ++ [hashBytes (u64 999)] ++ ys
     check "changed ID at a CBOR boundary" (Pair.transactionRoot altered == Pair.txRoot (Pair.transactions altered))
+  reject "short singleton ID" (Pair.transactionRoot ["bad"])
+  reject "long singleton ID" (Pair.transactionRoot [B.replicate 33 0])
   reject "invalid transaction ID in root" (Pair.transactionRoot [head orderedIds,"bad"])
   check "canonical index keys" (map Pair.indexKey [23,24,255,256,65535,65536,4294967296] ==
     map B.pack [[23],[24,24],[24,255],[25,1,0],[25,255,255],[26,0,1,0,0],[27,0,0,0,1,0,0,0,0]])

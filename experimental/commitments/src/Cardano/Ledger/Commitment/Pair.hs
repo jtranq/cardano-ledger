@@ -79,6 +79,12 @@ transactions = build . zipWith (\i tx -> (key i,tx)) [0..]
 -- allocating a key and a list cell for each digit of every transaction.
 transactionRoot :: [ByteString] -> Digest
 transactionRoot [] = txRoot Empty
+-- A singleton is the leaf at index zero with both key nibbles intact.
+-- Share the encoded path and length fields, never the transaction ID.
+transactionRoot [tx]
+  | B.length tx /= 32 = error "expected 32-byte transaction ID"
+  | otherwise = hashBytes (singlePrefix <> tx)
+  where singlePrefix = B.concat ["\x83\x02",pathField (key 0),"\x58\x20"]
 transactionRoot ids = case build 0 0 (fromIntegral (length ids) - 1) ids of
   (root,[]) -> root
   _ -> error "unconsumed transaction IDs"
