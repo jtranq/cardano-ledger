@@ -8,6 +8,7 @@ import Control.Exception (ErrorCall, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.Bits (xor)
 import qualified Data.ByteString as B
+import qualified Data.ByteString.Short as Short
 import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Lazy as BL
 import Data.Either (isLeft)
@@ -47,6 +48,8 @@ main = do
         partialStake = foldl addPool startPools prefix
         resumed = foldl addPool partialStake suffix
         expected = rowsRoot (pools total ws)
+    let compact = foldl (\a (k,v) -> addPoolShort a (Short.toShort k) v) startPools ws
+    check "compact ledger keys" (finishPools total compact == Just expected)
     check "rolling root" (poolCount resumed == n && finishPools total resumed == Just expected)
     check "root only" (poolRoot total ws == expected)
   -- Compare keys as unsigned bytes even across the high bit. The retained
@@ -66,6 +69,8 @@ main = do
   reject "wrong total" (poolRoot 49 poolRows)
   reject "unsorted root" (poolRoot 50 (reverse poolRows))
   reject "repeated root" (poolRoot 40 (replicate 2 (head poolRows)))
+  reject "short ledger key" (addPoolShort startPools Short.empty 1)
+  reject "compact duplicate" (addPoolShort parent (Short.toShort (pool 1)) 2)
   reject "short key" (poolRoot 1 [("x",1)])
   reject "overflow" (poolRoot 1 [(pool 1,maxBound),(pool 2,2)])
   Just s <- pure (opening stake 1)
@@ -89,9 +94,16 @@ main = do
         ,(257,"e99d7b22e1666c1e6f399821bdfca701df43a649492eee68ae1178f684319412")]
   forM_ vectors $ \(n,h) -> check "independent MPT vector"
     (hex (Pair.txRoot (Pair.transactions (take n orderedIds))) == h)
-  forM_ ([0..257] ++ [271,272,273,440,511,512,513,4096,65537]) $ \n -> do
+  forM_ ([0..520] ++ [4095,4096,4097,65535,65536,65537,65538]) $ \n -> do
     let batch = take n (cycle orderedIds)
     check "root without proof nodes" (Pair.transactionRoot batch == Pair.txRoot (Pair.transactions batch))
+  forM_ [0,15,16,23,24,255,256,330] $ \i -> do
+    let batch = take 331 (cycle orderedIds)
+        xs = take i batch
+        ys = drop (i + 1) batch
+    reject "invalid ID inside a branch" (Pair.transactionRoot (xs ++ ["bad"] ++ ys))
+    let altered = xs ++ [hashBytes (u64 999)] ++ ys
+    check "changed ID at a CBOR boundary" (Pair.transactionRoot altered == Pair.txRoot (Pair.transactions altered))
   reject "invalid transaction ID in root" (Pair.transactionRoot [head orderedIds,"bad"])
   check "canonical index keys" (map Pair.indexKey [23,24,255,256,65535,65536,4294967296] ==
     map B.pack [[23],[24,24],[24,255],[25,1,0],[25,255,255],[26,0,1,0,0],[27,0,0,0,1,0,0,0,0]])

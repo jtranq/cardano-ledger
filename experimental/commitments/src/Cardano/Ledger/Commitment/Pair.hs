@@ -11,7 +11,7 @@ module Cardano.Ledger.Commitment.Pair
 
 import Cardano.Ledger.Commitment (Context (..), Digest, hashBytes, u64)
 import qualified Cardano.Ledger.Commitment as C
-import Data.Bits ((.&.), shiftR)
+import Data.Bits ((.&.), (.|.), shiftR)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Data.List (groupBy)
@@ -74,48 +74,86 @@ transactions = build . zipWith (\i tx -> (key i,tx)) [0..]
           | otherwise = i
     strip n = map (\(p,v) -> (B.drop n p,v))
 
--- | Validate a root without retaining paths or child maps for proof serving.
--- Indices are dense and assigned by position. Share only a bounded prefix of
--- their encodings across blocks. Larger indices follow the same wire rules.
+-- | Hash consecutive transaction IDs in order. A prefix of canonical unsigned
+-- CBOR keys covers a contiguous range of indices. Track its bounds instead of
+-- allocating a key and a list cell for each digit of every transaction.
 transactionRoot :: [ByteString] -> Digest
-transactionRoot ids = build 0 (assign smallKeys ids)
+transactionRoot [] = txRoot Empty
+transactionRoot ids = case build 0 0 (fromIntegral (length ids) - 1) ids of
+  (root,[]) -> root
+  _ -> error "unconsumed transaction IDs"
   where
-    assign _ [] = []
-    assign (k:ks) (tx:rest) = (k,tx) : assign ks rest
-    assign [] rest = zipWith (\i tx -> (key i,tx)) [smallCount..] rest
+    padding 0 xs = xs
+    padding n xs = B.replicate n 246 : xs
 
-    build _ [] = txRoot Empty
-    build depth [(k,tx)]
+    tip tx
       | B.length tx /= 32 = error "expected 32-byte transaction ID"
-      | depth == B.length k = hashBytes ("\x83\x02\x40\x58\x20" <> tx)
-      | otherwise = hashBytes (leaf (B.drop depth k) tx)
-    build depth entries@((first,_):_)
-      | next > depth =
-          let path = B.take (next - depth) (B.drop depth first)
-           in hashBytes (B.concat ["\x83\x01",pathField path,hashField (build next entries)])
-      | otherwise = hashBytes (B.concat ("\x82\x00\x90" : fields 0 entries))
+      | otherwise = hashBytes ("\x83\x02\x40\x58\x20" <> tx)
+
+    build !depth !lo !hi input
+      | lo == hi = case input of
+          tx:rest
+            | B.length tx /= 32 -> error "expected 32-byte transaction ID"
+            | depth == digits lo -> (tip tx,rest)
+            | otherwise -> (hashBytes (leaf (B.drop depth (key lo)) tx),rest)
+          [] -> error "missing transaction ID"
+      | otherwise =
+          let (!parts,remaining)
+                | next + 1 == digits hi =
+                    let start = nibble lo next
+                        (children,rest) = leaves start (nibble hi next) input
+                     in (padding start children,rest)
+                | otherwise = fields 0 lo input
+              branch = hashBytes (B.concat ("\x82\x00\x90" : parts))
+              path = B.take (next-depth) (B.drop depth (key lo))
+              root | next == depth = branch
+                   | otherwise = hashBytes (B.concat ["\x83\x01",pathField path,"\x58\x20",branch])
+           in (root,remaining)
       where
-        -- Sorted prefix-free keys let the two endpoints determine the
-        -- common prefix. Within a branch each digit occurs in just one run.
-        final = fst (last entries)
-        next = shared depth
-        shared i
-          | B.index first i == B.index final i = shared (i+1)
-          | otherwise = i
-        digit (k,_) = fromIntegral (B.index k depth) :: Int
-        fields i [] = [B.replicate (16-i) 246 | i < 16]
-        fields i (x:rest) =
-          let d = digit x
-              (same,more) = span ((== d) . digit) rest
-              child = hashField (build (depth+1) (x:same))
-              suffix = child : fields (d+1) more
-           in if d == i then suffix else B.replicate (d-i) 246 : suffix
+        -- Skip the common path until a child boundary falls inside [lo,hi].
+        next = split depth
+        split d | lastIndex lo d >= hi = split (d+1)
+                | otherwise = d
+        -- CBOR key widths never decrease. If even the last key ends
+        -- here, all remaining children are consecutive leaves.
+        leaves !i !end xs
+          | i > end = (padding (16-i) [],xs)
+          | tx:rest <- xs =
+              let (more,remaining) = leaves (i+1) end rest
+               in ("\x58\x20" : tip tx : more,remaining)
+          | otherwise = error "missing transaction ID"
 
-smallCount :: Word64
-smallCount = 512
+        fields !i !start txs =
+          let d = nibble start next
+              end = min hi (lastIndex start next)
+              (!child,rest) = build (next+1) start end txs
+              (more,remaining)
+                | end == hi = (padding (15-d) [],rest)
+                | otherwise = fields (d+1) (end+1) rest
+              fields' = "\x58\x20" : child : more
+           in (padding (d-i) fields',remaining)
 
-smallKeys :: [ByteString]
-smallKeys = map key [0..smallCount-1]
+-- The two nibbles of the first byte identify a small integer or its
+-- payload width. Each following digit fixes four more high bits.
+digits :: Word64 -> Int
+digits i
+  | i < 24 = 2
+  | i < 256 = 4
+  | i < 65536 = 6
+  | i < 4294967296 = 10
+  | otherwise = 18
+
+nibble :: Word64 -> Int -> Int
+nibble i 0 = if i < 16 then 0 else 1
+nibble i 1
+  | i < 24 = fromIntegral i .&. 15
+  | otherwise = fromIntegral (B.head (indexKey i)) .&. 15
+nibble i depth = fromIntegral (i `shiftR` (4 * (digits i - depth - 1))) .&. 15
+
+-- Inclusive ends avoid wrapping around at the widest CBOR integer.
+lastIndex :: Word64 -> Int -> Word64
+lastIndex i 0 = if i < 16 then 15 else maxBound
+lastIndex i depth = i .|. (maxBound `shiftR` (64 - 4 * (digits i - depth - 1)))
 
 -- | Root-to-leaf CBOR nodes. The proof includes the leaf transaction ID.
 proveTx :: Trie -> Word64 -> Maybe [ByteString]

@@ -5,25 +5,29 @@
 
 module Cardano.Ledger.Commitment
   ( Digest, hashBytes, u64, Context (..)
-  , PoolAccumulator, startPools, poolCount, addPool, finishPools, poolRoot
+  , PoolAccumulator, startPools, poolCount, addPool, addPoolShort, finishPools, poolRoot
   , Rows, pools, rowsRoot, opening, verifyRow, deriveRow
   ) where
 
-import Cardano.Crypto.Hash (Blake2b_256, hashToBytes, hashToBytesShort, hashWith)
+import Cardano.Crypto.Hash (Blake2b_256)
+import qualified Cardano.Crypto.Hash as Crypto
 import Control.Monad (guard)
 import Data.Bits (shiftR)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Short as S
 import Data.List (foldl')
+import Data.Proxy (Proxy (..))
 import Data.Word (Word64, Word8)
 import GHC.Generics (Generic)
 import NoThunks.Class (NoThunks)
 
 type Digest = ByteString
 
+-- The commitment format already uses raw digest bytes. Avoid converting
+-- every intermediate through a typed ledger hash and back.
 hashBytes :: ByteString -> Digest
-hashBytes = hashToBytes . hashWith @Blake2b_256 id
+hashBytes = Crypto.digest (Proxy @Blake2b_256)
 
 -- Fill one buffer directly. Packing lists of octets dominates allocation
 -- when the ledger streams thousands of pool weights through the same code.
@@ -82,20 +86,25 @@ poolCount :: PoolAccumulator -> Word64
 poolCount (PoolAccumulator n _ _ _) = n
 
 addPool :: PoolAccumulator -> (ByteString, Word64) -> PoolAccumulator
-addPool (PoolAccumulator n subtotal previous peaks) (key, weight)
+addPool acc (key,weight)
   | B.length key /= 28 = error "invalid pool key width"
+  | otherwise = addPoolShort acc (S.toShort key) weight
+
+-- | Accept a compact ledger key without a round trip through ByteString.
+addPoolShort :: PoolAccumulator -> S.ShortByteString -> Word64 -> PoolAccumulator
+addPoolShort (PoolAccumulator n subtotal previous peaks) compactKey weight
+  | S.length compactKey /= 28 = error "invalid pool key width"
   | compactKey <= previous = error "unordered or repeated pool"
   | maxBound - subtotal < weight = error "active stake overflow"
   | n == maxBound = error "pool count overflow"
   | otherwise = PoolAccumulator (n + 1) (subtotal + weight) compactKey (carry n digest peaks)
   where
-    compactKey = S.toShort key
     -- tag (1), ordinal (8), pool ID (28), lovelace (8)
     digest = poolDigest (fixedBytes 45 byte)
     byte 0 = 4
     byte i
       | i < 9 = wordByte n (i - 1)
-      | i < 37 = B.index key (i - 9)
+      | i < 37 = S.index compactKey (i - 9)
       | otherwise = wordByte weight (i - 37)
     carry !i !rhs stack
       | even i = Peak rhs stack
@@ -103,7 +112,7 @@ addPool (PoolAccumulator n subtotal previous peaks) (key, weight)
       | otherwise = error "missing pool subtree"
 
 poolDigest :: ByteString -> S.ShortByteString
-poolDigest = hashToBytesShort . hashWith @Blake2b_256 id
+poolDigest = S.toShort . hashBytes
 
 -- Both children are already compact. Read them in place instead of
 -- expanding two short byte strings and then concatenating a third.
