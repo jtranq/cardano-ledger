@@ -37,6 +37,22 @@ main = do
       poolRows = [(pool 1,20),(pool 2,30)]
       stake = pools 50 poolRows
       ctx = Context 764824073 206236815 675
+  let empty = hashBytes (B.cons 6 (B.replicate 16 0))
+      zeros = [(pool 1,0),(pool 2,0)]
+      zeroAcc = foldl addPool startPools zeros
+      zeroTree = pools 0 zeros
+      zeroRoot = rowsRoot zeroTree
+      oneAcc = addPool startPools (pool 1,1)
+  check "empty active distribution" (rowsRoot (pools 0 []) == empty &&
+    poolRoot 0 [] == empty && finishLedgerPools 1 startPools == Just empty)
+  check "no empty stake proof" (opening (pools 0 []) 0 == Nothing)
+  check "retain zero-weight keys" (zeroRoot /= empty &&
+    finishLedgerPools 1 zeroAcc == Just zeroRoot && poolRoot 0 zeros == zeroRoot)
+  check "one real lovelace" (finishLedgerPools 1 oneAcc == finishPools 1 oneAcc &&
+    finishLedgerPools 1 oneAcc /= Just empty)
+  check "wrong denominator" (all (\n -> finishLedgerPools n zeroAcc == Nothing) [0,2])
+  check "zero proof" (maybe False (verifyRow zeroRoot 0 1 (pool 2 <> u64 0)) (opening zeroTree 1))
+  reject "zero with positive weight" (pools 0 [(pool 1,1)])
   reject "bad total" (pools 51 poolRows)
   reject "bad key" (pools 1 [("x",1)])
   reject "unordered" (pools 50 (reverse poolRows))
@@ -65,7 +81,7 @@ main = do
   check "fork-local prefix" (extend 2 == Just (rowsRoot stake) && extend 3 /= extend 2)
   check "no speculative digest for an empty mark" (finishPools 1 startPools == Nothing)
   check "no partial digest for wrong total" (finishPools 50 parent == Nothing)
-  reject "empty active stake" (poolRoot 0 [])
+  reject "positive total without pools" (poolRoot 1 [])
   reject "wrong total" (poolRoot 49 poolRows)
   reject "unsorted root" (poolRoot 50 (reverse poolRows))
   reject "repeated root" (poolRoot 40 (replicate 2 (head poolRows)))

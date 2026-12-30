@@ -5,7 +5,7 @@
 
 module Cardano.Ledger.Commitment
   ( Digest, hashBytes, u64, Context (..)
-  , PoolAccumulator, startPools, poolCount, addPool, addPoolShort, finishPools, poolRoot
+  , PoolAccumulator, startPools, poolCount, addPool, addPoolShort, finishPools, finishLedgerPools, poolRoot
   , Rows, pools, rowsRoot, opening, verifyRow, deriveRow
   ) where
 
@@ -57,11 +57,10 @@ data Rows = Rows !Word8 !Word64 !Word64 ![ByteString] !Digest
 rowsRoot :: Rows -> Digest
 rowsRoot (Rows _ _ _ _ r) = r
 
--- | Input must be in strict pool ID order. The denominator is taken from
--- the same ledger distribution as the individual weights.
+-- | Strict pool ID order. Commit to lovelace, never a division sentinel.
 pools :: Word64 -> [(ByteString, Word64)] -> Rows
 pools total entries
-  | total == 0 || sum (map (toInteger . snd) entries) /= toInteger total =
+  | sum (map (toInteger . snd) entries) /= toInteger total =
       error "inconsistent active stake"
   | not (and $ zipWith (<) ids (drop 1 ids)) = error "unordered or repeated pool"
   | otherwise = rows 4 total [k <> u64 v | (k,v) <- entries]
@@ -127,12 +126,21 @@ mergePools left rhs = poolDigest (fixedBytes 65 byte)
 -- | Odd subtrees advance without a hash until they have a left sibling.
 finishPools :: Word64 -> PoolAccumulator -> Maybe Digest
 finishPools total (PoolAccumulator n subtotal _ peaks)
-  | total == 0 || subtotal /= total = Nothing
+  | subtotal /= total = Nothing
+  | n == 0 = Just $! tag 6 [u64 0, u64 0]
   | Peak rhs rest <- peaks = Just $! tag 6 [u64 n, u64 total, S.fromShort (join rhs rest)]
   | otherwise = Nothing
   where
     join !rhs End = rhs
     join !rhs (Peak left rest) = join (mergePools left rhs) rest
+
+-- | The ledger uses a nonzero denominator even when there is no active
+-- stake. One real lovelace is distinguishable from that sentinel only
+-- after folding the complete distribution.
+finishLedgerPools :: Word64 -> PoolAccumulator -> Maybe Digest
+finishLedgerPools denominator acc@(PoolAccumulator _ subtotal _ _)
+  | denominator == max 1 subtotal = finishPools subtotal acc
+  | otherwise = Nothing
 
 -- | Same digest as rowsRoot . pools total, without building a proof tree.
 poolRoot :: Word64 -> [(ByteString, Word64)] -> Digest
@@ -188,6 +196,7 @@ verifyRow expected total i value proof = deriveRow total i value proof == Just e
 deriveRow :: Word64 -> Word64 -> ByteString -> ByteString -> Maybe Digest
 deriveRow total i value proof = do
   guard (B.length proof >= 25 && validRow t value)
+  guard (read64 (B.drop 28 value) <= total)
   guard (field 9 == total && field 17 == i && i < n)
   check n i (leaf t i value) (B.drop 25 proof)
   where
